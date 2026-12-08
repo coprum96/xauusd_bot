@@ -1,0 +1,19 @@
+{
+  "symbol": "XAUUSD",
+  "symbol_suffix": "",
+  "broker_name": "FILL_FROM_MT5",
+  "server_name": "FILL_FROM_MT5",
+  "server_timezone": "Etc/GMT-2",
+  "server_dst_rule": "US",
+  "digits": 2,
+  "point": 0.01,
+  "tick_size": 0.01,
+  "tick_value": 1.0,
+  "trade_contract_size": 100.0,
+  "volume_min": 0.01,
+  "volume_step": 0.01,
+  "volume_max": 100.0,
+  "stops_level": 0,
+  "commission_per_lot_per_side_usd": 0.0,
+  "notes": "Replace FILL_* and numeric fields from MT5 symbol_info / account. Never hard-code guesses in strategy code — load this file."
+}

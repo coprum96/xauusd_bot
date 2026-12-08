@@ -1,0 +1,5 @@
+event_time_utc,currency,impact,event_name,notes
+2023-01-06T13:30:00Z,USD,high,NFP,example row — replace with full calendar covering your data span
+2023-01-12T13:30:00Z,USD,high,CPI,
+2023-02-01T19:00:00Z,USD,high,FOMC,
+2023-03-07T15:00:00Z,USD,high,Fed Chair Speech,

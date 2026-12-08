@@ -1,0 +1,17 @@
+{
+  "name": "rb_ny_1_5r",
+  "family": "range_breakout",
+  "session": "newyork",
+  "use_alt_window": false,
+  "buffer_atr_k": 0.15,
+  "stop_atr_mult": 1.25,
+  "max_stop_atr": 2.0,
+  "target_r": 1.5,
+  "range_atr_x": 1.2,
+  "close_percentile": 0.2,
+  "momentum_stop_atr": 0.9,
+  "use_m15_ema50_slope_filter": false,
+  "slope_lookback": 3,
+  "spread_fraction_of_stop": null,
+  "notes": ""
+}
