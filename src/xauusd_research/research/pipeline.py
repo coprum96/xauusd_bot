@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from xauusd_research.config import COST_SCENARIOS, Paths, load_instrument_spec
+from xauusd_research.config import COST_SCENARIOS, Paths, assert_spec_ready
 from xauusd_research.data.loader import refuse_holdout_in_research
 from xauusd_research.engine.backtest import run_backtest
 from xauusd_research.engine.metrics import summarize_trades
@@ -42,7 +42,7 @@ def run_research(
     write_default_presets()
     presets = presets or load_presets()
 
-    spec = load_instrument_spec()
+    spec = assert_spec_ready()
     news = load_news_calendar(data_start=bounds.first, data_end=bounds.last)
     train = m1_research.loc[m1_research.index < bounds.train_end]
     validation = m1_research.loc[
@@ -102,6 +102,8 @@ def run_research(
             walkforward=wf,
             bootstrap_p5_total_r=boot.p5_total_r if boot.p5_total_r == boot.p5_total_r else -1.0,
             param_stable=stable,
+            news_coverage_ok=news.covers_data,
+            news_coverage_detail=news.coverage_warning,
         )
 
         # Log variant (including rejects)
@@ -225,9 +227,10 @@ def run_research(
     summary_lines += [
         "## Multiple testing",
         "",
-        f"- Variants logged (all-time in this repo log): **{n_variants}**",
+        f"- Variants logged (all-time in `state/variants.jsonl`): **{n_variants}**",
+        f"- Method: **{mt.get('method')}**",
         f"- Sharpe (validation trades pooled): {mt.get('sharpe')}",
-        f"- Deflated Sharpe (/√N variants): {mt.get('deflated_sharpe')}",
+        f"- Crude deflated estimate Sharpe/√N: {mt.get('crude_deflated_sharpe')}",
         f"- Bonferroni-adjusted p(mean R): {mt.get('bonferroni_p')}",
         "",
         "## One-line recommendation",

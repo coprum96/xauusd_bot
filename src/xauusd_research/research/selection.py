@@ -24,6 +24,8 @@ def select_preset(
     walkforward: WalkForwardResult,
     bootstrap_p5_total_r: float,
     param_stable: bool,
+    news_coverage_ok: bool = True,
+    news_coverage_detail: str | None = None,
 ) -> SelectionResult:
     defaults = ResearchDefaults()
     reasons: list[str] = []
@@ -31,6 +33,10 @@ def select_preset(
     def need(cond: bool, msg: str) -> None:
         if not cond:
             reasons.append(msg)
+
+    if not news_coverage_ok:
+        detail = news_coverage_detail or "news calendar does not cover the full data period"
+        return SelectionResult("INCONCLUSIVE", (detail,), False)
 
     need(train.avg_r > 0 and train.total_r > 0, f"train avg/total R not positive (avg={train.avg_r})")
     need(
@@ -69,7 +75,6 @@ def select_preset(
     if not reasons:
         return SelectionResult("PASS", ("all gates passed",), True)
 
-    # INCONCLUSIVE when sample is too small to judge
     if combined < defaults.min_trades_train_val or validation.trades < defaults.min_trades_validation:
         return SelectionResult("INCONCLUSIVE", tuple(reasons), False)
     return SelectionResult("FAIL", tuple(reasons), False)

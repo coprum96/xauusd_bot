@@ -77,24 +77,37 @@ def monte_carlo_order(trades: list[Trade], n: int | None = None, seed: int = 7) 
     )
 
 
-def deflated_sharpe(rs: list[float], n_variants: int) -> dict[str, float]:
-    """Simple deflated Sharpe / Bonferroni-style note on mean R."""
+def deflated_sharpe(rs: list[float], n_variants: int) -> dict[str, float | str]:
+    """Crude multiple-testing haircut: Sharpe / sqrt(N_variants).
+
+    This is **not** the Bailey & López de Prado Deflated Sharpe Ratio (DSR).
+    It is a conservative back-of-envelope estimate labelled as such in reports.
+    """
     if len(rs) < 2:
-        return {"sharpe": float("nan"), "deflated_sharpe": float("nan"), "bonferroni_p": float("nan")}
+        return {
+            "sharpe": float("nan"),
+            "crude_deflated_sharpe": float("nan"),
+            "bonferroni_p": float("nan"),
+            "method": "crude_sharpe_over_sqrt_N — NOT Bailey/LdP DSR",
+        }
     arr = np.array(rs, dtype=float)
     mean = float(arr.mean())
     std = float(arr.std(ddof=1))
     sharpe = mean / std * math.sqrt(len(arr)) if std > 0 else float("nan")
-    # Rough haircut: divide by sqrt(n_variants)
-    deflated = sharpe / math.sqrt(max(n_variants, 1)) if sharpe == sharpe else float("nan")
-    # two-sided t-ish p on mean R, Bonferroni adjusted
+    crude = sharpe / math.sqrt(max(n_variants, 1)) if sharpe == sharpe else float("nan")
     se = std / math.sqrt(len(arr)) if std > 0 else float("inf")
     from math import erfc
 
     z = abs(mean / se) if se > 0 else 0.0
     p = erfc(z / math.sqrt(2.0))
     p_adj = min(1.0, p * max(n_variants, 1))
-    return {"sharpe": sharpe, "deflated_sharpe": deflated, "bonferroni_p": p_adj, "mean_r": mean}
+    return {
+        "sharpe": sharpe,
+        "crude_deflated_sharpe": crude,
+        "bonferroni_p": p_adj,
+        "mean_r": mean,
+        "method": "crude_sharpe_over_sqrt_N — NOT Bailey/LdP DSR",
+    }
 
 
 def luck_exposure(trades: list[Trade]) -> dict[str, Any]:

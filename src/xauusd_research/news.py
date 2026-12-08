@@ -22,6 +22,8 @@ HIGH_IMPACT_NAMES = {
     "FOMC MINUTES",
 }
 
+NEWS_COLUMNS = ("event_time_utc", "currency", "impact", "event_name")
+
 
 @dataclass(frozen=True)
 class NewsEvent:
@@ -36,6 +38,10 @@ class NewsCalendar:
     events: list[NewsEvent]
     coverage_warning: str | None = None
 
+    @property
+    def covers_data(self) -> bool:
+        return self.coverage_warning is None
+
     def blackout(self, ts: pd.Timestamp, *, before_min: int | None = None, after_min: int | None = None) -> bool:
         defaults = ResearchDefaults()
         before = defaults.news_blackout_before_min if before_min is None else before_min
@@ -46,10 +52,6 @@ class NewsCalendar:
                 continue
             if ev.impact.lower() != "high":
                 continue
-            name_u = ev.name.upper()
-            if not any(k in name_u for k in HIGH_IMPACT_NAMES) and "FED" not in name_u:
-                # Still respect any row marked high-impact USD in the CSV
-                pass
             start = ev.time_utc - pd.Timedelta(minutes=before)
             end = ev.time_utc + pd.Timedelta(minutes=after)
             if start <= t <= end:
@@ -63,6 +65,7 @@ def load_news_calendar(
     data_start: pd.Timestamp | None = None,
     data_end: pd.Timestamp | None = None,
 ) -> NewsCalendar:
+    """Load a full UTC news CSV. See ``config/news_calendar.md`` for the format."""
     paths = Paths()
     path = path or paths.news_csv
     if not path.is_file():
@@ -70,10 +73,12 @@ def load_news_calendar(
 
     frame = pd.read_csv(path)
     cols = {c.lower().strip(): c for c in frame.columns}
-    required = ["event_time_utc", "currency", "impact", "event_name"]
-    for r in required:
+    for r in NEWS_COLUMNS:
         if r not in cols:
-            raise ValueError(f"news calendar missing column {r}")
+            raise ValueError(
+                f"news calendar missing column {r}. Required: {list(NEWS_COLUMNS)}. "
+                "See config/news_calendar.md."
+            )
 
     events: list[NewsEvent] = []
     for _, row in frame.iterrows():
@@ -97,11 +102,15 @@ def load_news_calendar(
         first, last = events[0].time_utc, events[-1].time_utc
         if first > data_start + pd.Timedelta(days=7) or last < data_end - pd.Timedelta(days=7):
             warning = (
-                f"WARNING: news calendar ({first.date()} → {last.date()}) does not cover "
-                f"full data period ({data_start.date()} → {data_end.date()}). "
-                "Blackouts are incomplete — edit config/news_calendar.csv."
+                f"news calendar ({first.date()} → {last.date()}) does not cover "
+                f"full data period ({data_start.date()} → {data_end.date()})"
             )
     elif not events:
-        warning = "WARNING: news calendar is empty — news blackout is NOT applied."
+        warning = "news calendar is empty — news blackout is NOT applied"
 
     return NewsCalendar(events=events, coverage_warning=warning)
+
+
+def assert_calendar_covers(calendar: NewsCalendar) -> None:
+    if calendar.coverage_warning:
+        raise ValueError(calendar.coverage_warning)
