@@ -1,4 +1,4 @@
-"""CLI: export-data, quality-report, research, walk-forward, robustness, report, xau-holdout."""
+"""CLI: export-data, fill-spec, freeze-split, quality-report, research, …, xau-holdout."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from xauusd_research.config import COST_SCENARIOS, Paths, load_instrument_spec
+from xauusd_research.config import COST_SCENARIOS, Paths, assert_spec_ready, load_instrument_spec
 from xauusd_research.strategies.base import load_presets, write_default_presets
 
 
@@ -19,31 +19,70 @@ def _cmd_export_data(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_quality_report(args: argparse.Namespace) -> int:
-    from xauusd_research.data.loader import _read_raw_m1, save_split_bounds
-    from xauusd_research.data.quality import write_data_quality_report
-    from xauusd_research.research.splits import three_way_boundaries
+def _cmd_fill_spec(args: argparse.Namespace) -> int:
+    from xauusd_research.data.export_mt5 import fill_spec_from_mt5
 
-    # Quality inspects the raw export (gaps across the whole file). It does not
-    # feed bars into strategies. Strategy commands use load_m1(mode="research").
+    path = fill_spec_from_mt5(symbol=args.symbol)
+    print(f"wrote {path}")
+    print(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def _cmd_freeze_split(args: argparse.Namespace) -> int:
+    from xauusd_research.data.loader import _read_raw_m1
+    from xauusd_research.research.splits import (
+        SplitBoundsError,
+        three_way_boundaries,
+        write_frozen_split_bounds,
+    )
+
     csv_path = args.csv or Paths().data_csv
     m1 = _read_raw_m1(csv_path)
     bounds = three_way_boundaries(m1)
-    save_split_bounds(bounds)
+    try:
+        path = write_frozen_split_bounds(bounds)
+    except SplitBoundsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"froze split bounds → {path}")
+    print(
+        f"train_end={bounds.train_end} validation_end={bounds.validation_end} "
+        f"data={bounds.first}→{bounds.last}"
+    )
+    return 0
+
+
+def _cmd_quality_report(args: argparse.Namespace) -> int:
+    from xauusd_research.data.loader import _read_raw_m1
+    from xauusd_research.data.quality import write_data_quality_report
+    from xauusd_research.research.splits import load_frozen_split_bounds
+
+    csv_path = args.csv or Paths().data_csv
+    m1 = _read_raw_m1(csv_path)
+    bounds = load_frozen_split_bounds()
     spec = load_instrument_spec()
     path = write_data_quality_report(m1, server_timezone=spec.server_timezone, path=args.out)
     print(f"wrote {path}")
-    print(f"split bounds: train_end={bounds.train_end} holdout_start={bounds.holdout_start}")
-    print("NOTE: quality-report inspects the full export file; strategy commands never load hold-out bars.")
+    print(f"frozen split: train_end={bounds.train_end} holdout_start={bounds.holdout_start}")
     return 0
 
 
 def _cmd_research(args: argparse.Namespace) -> int:
-    from xauusd_research.data.loader import load_m1
+    from xauusd_research.config import SpecNotReadyError
+    from xauusd_research.data.loader import SyntheticDataError, load_m1
     from xauusd_research.research.pipeline import run_research
 
+    try:
+        assert_spec_ready()
+    except SpecNotReadyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     write_default_presets()
-    m1, bounds = load_m1(args.csv, mode="research")
+    try:
+        m1, bounds = load_m1(args.csv, mode="research", allow_synthetic=False)
+    except SyntheticDataError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     result = run_research(m1, bounds, reports_dir=args.reports)
     print(json.dumps({k: result[k] for k in ("passed", "n_variants", "summary_path", "news_warning")}, indent=2))
     print("\nVerdicts:")
@@ -57,12 +96,12 @@ def _cmd_research(args: argparse.Namespace) -> int:
 
 def _cmd_walk_forward(args: argparse.Namespace) -> int:
     from xauusd_research.data.loader import load_m1
-    from xauusd_research.engine.metrics import summarize_trades
     from xauusd_research.news import load_news_calendar
     from xauusd_research.research.report import fmt_stats, write_summary_md
-    from xauusd_research.research.walkforward import run_walk_forward
     from xauusd_research.research.variants import append_variant
+    from xauusd_research.research.walkforward import run_walk_forward
 
+    assert_spec_ready()
     write_default_presets()
     m1, bounds = load_m1(args.csv, mode="research")
     spec = load_instrument_spec()
@@ -109,6 +148,7 @@ def _cmd_robustness(args: argparse.Namespace) -> int:
     )
     from xauusd_research.research.variants import count_variants
 
+    assert_spec_ready()
     write_default_presets()
     m1, bounds = load_m1(args.csv, mode="research")
     spec = load_instrument_spec()
@@ -132,7 +172,7 @@ def _cmd_robustness(args: argparse.Namespace) -> int:
             f"- MC p95 losing streak: {mc.longest_losing_streak_p95}",
             f"- Param stable: {stable}",
             f"- Luck: {luck.get('flags')}",
-            f"- Deflated Sharpe: {mt}",
+            f"- Multiple-testing estimate: {mt}",
             "",
         ]
         for g in grid:
@@ -154,20 +194,23 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
-    from xauusd_research.research.holdout import freeze_preset
+    from xauusd_research.research.holdout import HoldoutLockError, freeze_preset
 
     write_default_presets()
     presets = {p.name: p for p in load_presets()}
     if args.preset not in presets:
         print(f"unknown preset {args.preset}", file=sys.stderr)
         return 1
-    path = freeze_preset(presets[args.preset])
+    try:
+        path = freeze_preset(presets[args.preset])
+    except HoldoutLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"frozen {args.preset} → {path}")
     return 0
 
 
 def _cmd_holdout(args: argparse.Namespace) -> int:
-    """One-shot hold-out. Refuses second run for same preset / params hash."""
     from xauusd_research.data.loader import holdout_slice, load_m1
     from xauusd_research.engine.backtest import run_backtest
     from xauusd_research.engine.metrics import summarize_trades
@@ -186,7 +229,6 @@ def _cmd_holdout(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    # Write lock entry BEFORE evaluation
     write_holdout_log_entry(preset=preset, extra={"frozen": frozen, "status": "started"})
 
     full, bounds = load_m1(args.csv, mode="holdout_full")
@@ -222,6 +264,14 @@ def _build_parser() -> argparse.ArgumentParser:
     exp.add_argument("--symbol", type=str, default=None)
     exp.set_defaults(func=_cmd_export_data)
 
+    fs = sub.add_parser("fill-spec", help="Fill config/xauusd_spec.json from MT5 (Windows)")
+    fs.add_argument("--symbol", type=str, default=None)
+    fs.set_defaults(func=_cmd_fill_spec)
+
+    fsp = sub.add_parser("freeze-split", help="Freeze train/val/hold-out dates once into config/split_bounds.json")
+    fsp.add_argument("--csv", type=Path, default=None)
+    fsp.set_defaults(func=_cmd_freeze_split)
+
     q = sub.add_parser("quality-report", help="Write reports/data_quality.md")
     q.add_argument("--csv", type=Path, default=None)
     q.add_argument("--out", type=Path, default=None)
@@ -248,7 +298,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--reports", type=Path, default=None)
     rep.set_defaults(func=_cmd_report)
 
-    fr = sub.add_parser("freeze", help="Freeze a preset before one-shot hold-out")
+    fr = sub.add_parser("freeze", help="Freeze a PASS preset before one-shot hold-out")
     fr.add_argument("--preset", required=True)
     fr.set_defaults(func=_cmd_freeze)
 

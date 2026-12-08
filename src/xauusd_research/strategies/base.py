@@ -35,6 +35,8 @@ class Preset:
     slope_lookback: int = 3
     # spread filters (logged; defaults from ResearchDefaults if omitted at runtime)
     spread_fraction_of_stop: float | None = None
+    # range breakout: default first signal per range/direction only
+    allow_breakout_reentry_after_stop: bool = False
     notes: str = ""
 
     def params_hash(self) -> str:

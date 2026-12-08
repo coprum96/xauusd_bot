@@ -50,8 +50,16 @@ def make_synthetic_m1(
 
 
 def write_synthetic_csv(path: Path | None = None, **kwargs) -> Path:
+    """Write synthetic M1 for tests only. Marks the file so research commands refuse it."""
+    from xauusd_research.data.loader import synthetic_marker_path
+
     paths = Paths()
     path = path or paths.data_csv
     path.parent.mkdir(parents=True, exist_ok=True)
     make_synthetic_m1(**kwargs).to_csv(path, sep="\t", index=False)
+    marker = synthetic_marker_path(path)
+    marker.write_text(
+        "SYNTHETIC — for pytest only. Research commands refuse this file.\n",
+        encoding="utf-8",
+    )
     return path

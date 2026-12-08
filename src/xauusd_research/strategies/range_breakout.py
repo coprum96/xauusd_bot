@@ -39,13 +39,14 @@ def generate_range_breakout_signals(
         hi = float(range_bars["high"].max())
         lo = float(range_bars["low"].min())
 
+        fired_long = False
+        fired_short = False
         entry_bars = m5.loc[(m5.index >= entry_start) & (m5.index < entry_end)]
         for ts, row in entry_bars.iterrows():
-            decision_time = ts + bar_delta  # M5 bar close — features must be known by then
+            decision_time = ts + bar_delta
             if decision_time > entry_end:
                 continue
 
-            # M5 ATR on this closed bar is known at decision_time (bar open == ts)
             a5 = m5_atr.asof(ts)
             a15 = closed_htf_asof(m15_atr, "M15", decision_time)
             if pd.isna(a15) or pd.isna(a5) or a15 <= 0 or a5 <= 0:
@@ -60,7 +61,18 @@ def generate_range_breakout_signals(
             else:
                 continue
 
+            # First valid signal per range per direction unless re-entry after stop is explicit
+            if direction == "long" and fired_long and not preset.allow_breakout_reentry_after_stop:
+                continue
+            if direction == "short" and fired_short and not preset.allow_breakout_reentry_after_stop:
+                continue
+
             filters: list[str] = []
+            if preset.allow_breakout_reentry_after_stop:
+                filters.append("allow_breakout_reentry_after_stop")
+            if (direction == "long" and fired_long) or (direction == "short" and fired_short):
+                filters.append("reentry_after_prior_signal")
+
             if preset.use_m15_ema50_slope_filter:
                 e_now = closed_htf_asof(m15_ema50, "M15", decision_time)
                 e_prev = closed_htf_asof(
@@ -84,6 +96,7 @@ def generate_range_breakout_signals(
                     continue
                 sl = close - stop_dist
                 tp = close + preset.target_r * stop_dist
+                fired_long = True
             else:
                 dist_opp = hi - close
                 dist_atr = preset.stop_atr_mult * float(a5)
@@ -92,6 +105,7 @@ def generate_range_breakout_signals(
                     continue
                 sl = close + stop_dist
                 tp = close - preset.target_r * stop_dist
+                fired_short = True
 
             signals.append(
                 Signal(
