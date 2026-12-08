@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Literal
 
@@ -10,7 +9,11 @@ import pandas as pd
 
 from xauusd_research.config import Paths, load_instrument_spec
 from xauusd_research.models import validate_candles
-from xauusd_research.research.splits import SplitBounds, three_way_boundaries
+from xauusd_research.research.splits import (
+    SplitBounds,
+    assert_data_matches_frozen,
+    load_frozen_split_bounds,
+)
 from xauusd_research.timeutils import localize_mt5_server_index
 
 LoadMode = Literal["research", "holdout_full"]
@@ -20,10 +23,13 @@ class HoldoutAccessError(PermissionError):
     """Raised when a non-holdout command tries to access the hold-out slice."""
 
 
+class SyntheticDataError(RuntimeError):
+    """Research commands must not use synthetic/sample data."""
+
+
 def _normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
     rename = {c: c.strip().lower() for c in frame.columns}
     frame = frame.rename(columns=rename)
-    # Prefer tickvol over vol/volume to avoid duplicate tick_volume columns
     if "tickvol" in frame.columns:
         frame = frame.rename(columns={"tickvol": "tick_volume"})
         frame = frame.drop(columns=[c for c in ("vol", "volume", "tick_vol") if c in frame.columns])
@@ -44,13 +50,18 @@ def _normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+def synthetic_marker_path(csv_path: Path) -> Path:
+    return csv_path.with_suffix(csv_path.suffix + ".synthetic")
+
+
 def _read_raw_m1(path: Path, server_timezone: str | None = None) -> pd.DataFrame:
     if not path.is_file():
         raise FileNotFoundError(
             f"M1 CSV not found: {path}. Export with `xauusd export-data` on the Windows MT5 machine."
         )
-    raw = path.read_text(encoding="utf-8", errors="replace")
-    sep = "\t" if raw.count("\t") > raw.count(",") else ","
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        head = fh.read(4096)
+    sep = "\t" if head.count("\t") > head.count(",") else ","
     frame = pd.read_csv(path, sep=sep)
     frame = _normalize_columns(frame)
 
@@ -70,7 +81,6 @@ def _read_raw_m1(path: Path, server_timezone: str | None = None) -> pd.DataFrame
     frame = frame.iloc[order].reset_index(drop=True)
     dt = dt.iloc[order].reset_index(drop=True)
 
-    # Prefer explicit UTC column if export wrote tz-aware UTC
     if getattr(dt.dt, "tz", None) is not None:
         index = pd.DatetimeIndex(dt).tz_convert("UTC")
     else:
@@ -79,7 +89,6 @@ def _read_raw_m1(path: Path, server_timezone: str | None = None) -> pd.DataFrame
             server_timezone=tz_name,
             server_dst_rule=spec.server_dst_rule,
         )
-    # Spread column from MT5 is in points; convert to price units once.
     out = pd.DataFrame(
         {
             "open": frame["open"].astype("float64"),
@@ -97,56 +106,29 @@ def _read_raw_m1(path: Path, server_timezone: str | None = None) -> pd.DataFrame
     return out
 
 
-def save_split_bounds(bounds: SplitBounds, path: Path | None = None) -> Path:
-    paths = Paths()
-    path = path or (paths.logs_dir / "split_bounds.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "first": bounds.first.isoformat(),
-        "train_end": bounds.train_end.isoformat(),
-        "validation_end": bounds.validation_end.isoformat(),
-        "holdout_start": bounds.holdout_start.isoformat(),
-        "last": bounds.last.isoformat(),
-    }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
-def load_split_bounds(path: Path | None = None) -> SplitBounds:
-    paths = Paths()
-    path = path or (paths.logs_dir / "split_bounds.json")
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"split bounds not found: {path}. Load data once via quality-report or research first."
-        )
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return SplitBounds(
-        train_end=pd.Timestamp(raw["train_end"]),
-        validation_end=pd.Timestamp(raw["validation_end"]),
-        first=pd.Timestamp(raw["first"]),
-        last=pd.Timestamp(raw["last"]),
-    )
-
-
 def load_m1(
     path: Path | None = None,
     *,
     server_timezone: str | None = None,
     mode: LoadMode = "research",
+    allow_synthetic: bool = False,
 ) -> tuple[pd.DataFrame, SplitBounds]:
-    """Load M1 bars, convert server wall-clock → UTC once.
+    """Load M1 bars using **frozen** split bounds from ``config/split_bounds.json``.
 
-    ``mode="research"`` (default for all commands except ``xau-holdout``):
-    returns train+validation only. Hold-out bars are stripped after bounds are
-    computed from the full span and persisted to ``logs/split_bounds.json``.
-
-    ``mode="holdout_full"``: returns the full frame (only for hold-out CLI).
+    Never recomputes or overwrites split boundaries.
+    ``mode="research"`` returns train+validation only.
     """
     paths = Paths()
     path = path or paths.data_csv
+    if not allow_synthetic and synthetic_marker_path(path).is_file():
+        raise SyntheticDataError(
+            f"refusing synthetic/sample data for research: {synthetic_marker_path(path)}. "
+            "Export real MT5 M1 with `xauusd export-data`."
+        )
+
     full = _read_raw_m1(path, server_timezone=server_timezone)
-    bounds = three_way_boundaries(full)
-    save_split_bounds(bounds)
+    bounds = load_frozen_split_bounds()
+    assert_data_matches_frozen(full, bounds)
 
     if mode == "research":
         research = full.loc[full.index < bounds.holdout_start].copy()
@@ -161,7 +143,6 @@ def holdout_slice(full: pd.DataFrame, bounds: SplitBounds) -> pd.DataFrame:
 
 
 def refuse_holdout_in_research(frame: pd.DataFrame, bounds: SplitBounds) -> None:
-    """Raise if any hold-out timestamp leaked into a research frame."""
     if frame.empty:
         return
     leaked = frame.index[frame.index >= bounds.holdout_start]

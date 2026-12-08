@@ -1,0 +1,8 @@
+{
+  "status": "UNFROZEN",
+  "train_end": null,
+  "validation_end": null,
+  "data_first": null,
+  "data_last": null,
+  "notes": "Run `xauusd freeze-split` once after exporting real M1 data. Boundaries are never recomputed thereafter."
+}

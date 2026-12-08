@@ -125,11 +125,11 @@ def localize_mt5_server_index(
         return index.tz_convert("UTC")
     rule = (server_dst_rule or "none").strip().upper()
     if rule == "US":
-        # Per-timestamp offset (vectorized via map)
-        offsets = [mt5_server_offset_hours(ts, "US") for ts in index]
-        # Build UTC = wall - offset
-        utc_times = [
-            pd.Timestamp(ts) - pd.Timedelta(hours=off) for ts, off in zip(index, offsets, strict=True)
-        ]
-        return pd.DatetimeIndex(utc_times, tz="UTC")
+        # Offset by calendar day only (cache unique dates — not per bar)
+        days = pd.DatetimeIndex(index.normalize().unique())
+        day_to_off = {d: mt5_server_offset_hours(pd.Timestamp(d), "US") for d in days}
+        offs = index.normalize().map(lambda d: day_to_off[pd.Timestamp(d)])
+        # wall clock interpreted as GMT+off → UTC = wall - off hours
+        utc = pd.DatetimeIndex(index) - pd.to_timedelta(offs.astype(int), unit="h")
+        return pd.DatetimeIndex(utc, tz="UTC")
     return localize_naive_to_utc(index, get_zoneinfo(server_timezone))
