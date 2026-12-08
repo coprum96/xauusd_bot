@@ -13,7 +13,7 @@ from xauusd_research.strategies.base import Signal, load_presets
 
 
 def test_hard_rules_enforced(repo_paths):
-    m1, bounds = load_m1(mode="research")
+    m1, bounds = load_m1(mode="research", allow_synthetic=True)
     m1 = m1.iloc[: 20 * 24 * 60]
     spec = load_instrument_spec()
     news = load_news_calendar(data_start=bounds.first, data_end=bounds.last)
@@ -32,7 +32,7 @@ def test_hard_rules_enforced(repo_paths):
 
 
 def test_one_position_blocks_overlapping_entries(repo_paths):
-    m1, _bounds = load_m1(mode="research")
+    m1, _bounds = load_m1(mode="research", allow_synthetic=True)
     m1 = m1.iloc[: 5 * 24 * 60]
     spec = load_instrument_spec()
     preset = load_presets()[0]

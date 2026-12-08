@@ -10,7 +10,7 @@ from xauusd_research.strategies.range_breakout import generate_range_breakout_si
 
 
 def test_resample_never_includes_future(repo_paths):
-    m1, _ = load_m1(mode="research")
+    m1, _ = load_m1(mode="research", allow_synthetic=True)
     m1 = m1.iloc[: 20_000]
     as_of = m1.index[10_000]
     m5 = resample_ohlcv(m1, "M5", as_of=as_of)
@@ -18,7 +18,7 @@ def test_resample_never_includes_future(repo_paths):
 
 
 def test_features_stable_when_truncating(repo_paths):
-    m1, _ = load_m1(mode="research")
+    m1, _ = load_m1(mode="research", allow_synthetic=True)
     m1 = m1.iloc[: 25_000]
     t = m1.index[12_000]
     full_m15 = resample_ohlcv(m1, "M15")
@@ -32,7 +32,7 @@ def test_features_stable_when_truncating(repo_paths):
 
 
 def test_signals_stable_when_truncating(repo_paths):
-    m1, _ = load_m1(mode="research")
+    m1, _ = load_m1(mode="research", allow_synthetic=True)
     # Two weeks is enough to prove no look-ahead in signal generation
     m1 = m1.iloc[: 14 * 24 * 60]
     preset = [p for p in load_presets() if p.family == "range_breakout"][0]
