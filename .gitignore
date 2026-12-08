@@ -1,0 +1,39 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Market data (large; keep placeholders)
+data/*
+!data/.gitkeep
+
+# Runtime / research outputs
+logs/*
+!logs/.gitkeep
+reports/*
+!reports/.gitkeep
+!reports/.gitkeep_tree
+
+# Large generated artifacts
+*.csv.gz
+*.parquet
+cache/
+results/
+STOP
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

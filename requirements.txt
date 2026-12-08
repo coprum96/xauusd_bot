@@ -1,0 +1,7 @@
+pandas>=2.0
+numpy>=1.24
+python-dotenv>=1.0
+tzdata>=2023.3
+pytest>=7.4
+# MetaTrader5 is Windows-only; used solely for read-only M1 export.
+MetaTrader5>=5.0.45; sys_platform == "win32"
