@@ -1,4 +1,4 @@
-"""Spread, slippage and commission model for XAUUSD."""
+"""Explicit bid/ask cost model for XAUUSD (candles are bid OHLC + spread)."""
 
 from __future__ import annotations
 
@@ -16,16 +16,22 @@ class FillCosts:
     commission_usd: float
     extra_slippage_per_oz: float = 0.0
 
-    @property
-    def total_price_friction(self) -> float:
-        """One-way price friction (spread side + slippage) in price units."""
-        return self.spread_price + self.slippage_price + self.extra_slippage_per_oz
 
-
-def typical_spread(m1: pd.DataFrame) -> float:
+def expanding_typical_spread(m1: pd.DataFrame) -> pd.Series:
+    """Expanding median of spread using only past bars (shifted — no look-ahead)."""
     if m1.empty:
-        return 0.0
-    return float(m1["spread"].median())
+        return pd.Series(dtype="float64")
+    return m1["spread"].expanding(min_periods=1).median().shift(1)
+
+
+def typical_spread_at(expanding: pd.Series, ts: pd.Timestamp, fallback: float = 0.0) -> float:
+    if expanding.empty or ts not in expanding.index:
+        val = expanding.asof(ts) if not expanding.empty else float("nan")
+    else:
+        val = expanding.loc[ts]
+    if pd.isna(val):
+        return float(fallback)
+    return float(val)
 
 
 def is_rollover_server(ts: pd.Timestamp, server_timezone: str) -> bool:
@@ -33,7 +39,7 @@ def is_rollover_server(ts: pd.Timestamp, server_timezone: str) -> bool:
     return local.hour == 23
 
 
-def entry_costs(
+def fill_costs(
     *,
     spread_at_bar: float,
     typical: float,
@@ -50,7 +56,8 @@ def entry_costs(
         if stop_or_news
         else defaults.slippage_normal_vs_typical_spread
     )
-    slippage = max(0.0, typical * slip_mult * mult)
+    slippage = max(0.0, typical * slip_mult)
+    # Extra scenario slippage is per oz in price units (XAUUSD quote)
     commission = float(spec.commission_per_lot_per_side_usd) * float(lots)
     return FillCosts(
         spread_price=spread,
@@ -60,21 +67,41 @@ def entry_costs(
     )
 
 
-def apply_entry_price(mid_or_bid_open: float, direction: str, costs: FillCosts) -> float:
-    """Candles are bid/mid-like; buys pay ask (= bid + spread), sells sell at bid."""
-    friction = costs.slippage_price + costs.extra_slippage_per_oz
-    if direction == "long":
-        return mid_or_bid_open + costs.spread_price + friction
-    return mid_or_bid_open - friction
+# Back-compat alias used by older call sites during transition
+entry_costs = fill_costs
 
 
-def apply_exit_price(mid_or_bid: float, direction: str, costs: FillCosts, *, is_stop: bool) -> float:
-    friction = costs.slippage_price + costs.extra_slippage_per_oz
+def bid_ask(bid: float, spread: float) -> tuple[float, float]:
+    return bid, bid + spread
+
+
+def apply_entry_price(bid_open: float, direction: str, costs: FillCosts) -> float:
+    """Longs enter at ask; shorts enter at bid. Slippage worsens the fill."""
+    slip = costs.slippage_price + costs.extra_slippage_per_oz
     if direction == "long":
-        # Exit long on bid, worse if stop slippage
-        return mid_or_bid - (friction if is_stop else costs.slippage_price * 0.5)
-    # Exit short covers ask
-    return mid_or_bid + costs.spread_price + (friction if is_stop else costs.slippage_price * 0.5)
+        return bid_open + costs.spread_price + slip  # ask + slippage
+    return bid_open - slip  # bid - slippage
+
+
+def apply_exit_price(bid_level: float, direction: str, costs: FillCosts, *, is_stop: bool) -> float:
+    """Longs exit at bid; shorts exit at ask. Do not re-apply entry spread.
+
+    Stop exits pay stop/news slippage only (already in costs when is_stop).
+    """
+    slip = costs.slippage_price + costs.extra_slippage_per_oz if is_stop else costs.slippage_price * 0.5
+    if direction == "long":
+        return bid_level - slip  # sell at bid
+    return bid_level + costs.spread_price + slip  # cover at ask
+
+
+def short_ask_ohlc(bid_open: float, bid_high: float, bid_low: float, bid_close: float, spread: float) -> tuple[float, float, float, float]:
+    """Ask path for short SL/TP checks: ask = bid + spread on each quote."""
+    return (
+        bid_open + spread,
+        bid_high + spread,
+        bid_low + spread,
+        bid_close + spread,
+    )
 
 
 def pnl_usd(

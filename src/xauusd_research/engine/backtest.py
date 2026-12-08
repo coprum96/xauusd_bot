@@ -7,7 +7,15 @@ from dataclasses import dataclass
 import pandas as pd
 
 from xauusd_research.config import COST_SCENARIOS, CostScenario, InstrumentSpec, ResearchDefaults, load_instrument_spec
-from xauusd_research.costs import apply_entry_price, apply_exit_price, entry_costs, pnl_usd, typical_spread
+from xauusd_research.costs import (
+    apply_entry_price,
+    apply_exit_price,
+    expanding_typical_spread,
+    fill_costs,
+    pnl_usd,
+    short_ask_ohlc,
+    typical_spread_at,
+)
 from xauusd_research.data.resample import resample_ohlcv
 from xauusd_research.models import BacktestResult, SkipRecord, Trade
 from xauusd_research.news import NewsCalendar, load_news_calendar
@@ -52,87 +60,90 @@ def generate_signals(preset: Preset, m5: pd.DataFrame, m15: pd.DataFrame, h1: pd
     raise ValueError(f"unknown family {preset.family}")
 
 
-def _m1_after(m1: pd.DataFrame, ts: pd.Timestamp) -> pd.DatetimeIndex:
-    return m1.index[m1.index > ts]
-
-
 def _simulate_exit(
     m1: pd.DataFrame,
     pos: _OpenPos,
     *,
-    typical: float,
+    typical_series: pd.Series,
     spec: InstrumentSpec,
     scenario: CostScenario,
     news: NewsCalendar,
 ) -> Trade:
-    defaults = ResearchDefaults()
     direction = pos.signal.direction
-    # Walk M1 bars from entry_time inclusive
     bars = m1.loc[m1.index >= pos.entry_time]
     exit_time = pos.entry_time
-    exit_price = pos.entry
+    exit_bid = pos.entry
     exit_reason = "session_end"
     is_stop = False
+    exit_spread = pos.spread_at_entry
 
     for ts, row in bars.iterrows():
-        op = float(row["open"])
-        # Force-close at session end BEFORE evaluating this bar's path:
-        # flatten at the open of the first bar at/after session_end.
+        bid_o = float(row["open"])
+        bid_h = float(row["high"])
+        bid_l = float(row["low"])
+        spread = float(row["spread"]) * scenario.spread_mult
+
         if ts >= pos.session_end:
-            exit_time, exit_price, exit_reason, is_stop = ts, op, "session_end", False
+            exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "session_end", False, spread
             break
 
-        high = float(row["high"])
-        low = float(row["low"])
-
-        hit_sl = hit_tp = False
         if direction == "long":
-            # Gap through stop: open already beyond SL
-            if op <= pos.sl:
-                exit_time, exit_price, exit_reason, is_stop = ts, op, "SL", True
+            # Long SL/TP against bid
+            if bid_o <= pos.sl:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
                 break
-            if op >= pos.tp:
-                exit_time, exit_price, exit_reason, is_stop = ts, op, "TP", False
+            if bid_o >= pos.tp:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, spread
                 break
-            hit_sl = low <= pos.sl
-            hit_tp = high >= pos.tp
+            hit_sl = bid_l <= pos.sl
+            hit_tp = bid_h >= pos.tp
+            if hit_sl and hit_tp:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, spread
+                break
+            if hit_sl:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, spread
+                break
+            if hit_tp:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp, "TP", False, spread
+                break
         else:
-            if op >= pos.sl:
-                exit_time, exit_price, exit_reason, is_stop = ts, op, "SL", True
+            # Short SL/TP against ask = bid + spread
+            ask_o, ask_h, ask_l, _ = short_ask_ohlc(bid_o, bid_h, bid_l, float(row["close"]), spread)
+            if ask_o >= pos.sl:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
                 break
-            if op <= pos.tp:
-                exit_time, exit_price, exit_reason, is_stop = ts, op, "TP", False
+            if ask_o <= pos.tp:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, spread
                 break
-            hit_sl = high >= pos.sl
-            hit_tp = low <= pos.tp
-
-        if hit_sl and hit_tp:
-            # Pessimistic: SL first
-            exit_time, exit_price, exit_reason, is_stop = ts, pos.sl, "SL", True
-            break
-        if hit_sl:
-            exit_time, exit_price, exit_reason, is_stop = ts, pos.sl, "SL", True
-            break
-        if hit_tp:
-            exit_time, exit_price, exit_reason, is_stop = ts, pos.tp, "TP", False
-            break
+            hit_sl = ask_h >= pos.sl
+            hit_tp = ask_l <= pos.tp
+            if hit_sl and hit_tp:
+                # SL at ask level → store bid equivalent for fill path
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, spread
+                break
+            if hit_sl:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, spread
+                break
+            if hit_tp:
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp - spread, "TP", False, spread
+                break
     else:
-        # Ran out of data
         last_ts = bars.index[-1] if len(bars) else pos.entry_time
         exit_time = last_ts
-        exit_price = float(bars.iloc[-1]["close"]) if len(bars) else pos.entry
+        exit_bid = float(bars.iloc[-1]["close"]) if len(bars) else pos.entry
+        exit_spread = float(bars.iloc[-1]["spread"]) * scenario.spread_mult if len(bars) else pos.spread_at_entry
         exit_reason = "session_end"
 
-    stop_or_news = is_stop or news.blackout(exit_time)
-    costs = entry_costs(
-        spread_at_bar=float(m1.loc[exit_time]["spread"]) if exit_time in m1.index else typical,
+    typical = typical_spread_at(typical_series, exit_time, fallback=pos.spread_at_entry)
+    costs = fill_costs(
+        spread_at_bar=exit_spread,
         typical=typical,
         lots=pos.lots,
         spec=spec,
         scenario=scenario,
-        stop_or_news=stop_or_news,
+        stop_or_news=is_stop or news.blackout(exit_time),
     )
-    fill = apply_exit_price(exit_price, direction, costs, is_stop=is_stop)
+    fill = apply_exit_price(exit_bid, direction, costs, is_stop=is_stop)
     exit_commission = float(spec.commission_per_lot_per_side_usd) * pos.lots
     pnl = pnl_usd(
         direction=direction,
@@ -143,9 +154,7 @@ def _simulate_exit(
         entry_commission=pos.entry_commission,
         exit_commission=exit_commission,
     )
-    # R net of costs vs actual stop distance incl. entry friction already in fill
     risk = pos.risk_usd if pos.risk_usd > 0 else 1.0
-    r_net = pnl / risk
 
     return Trade(
         preset="",
@@ -164,7 +173,7 @@ def _simulate_exit(
         exit_time=exit_time,
         exit_price=fill,
         exit_reason=exit_reason,  # type: ignore[arg-type]
-        r_net=r_net,
+        r_net=pnl / risk,
         filters_hit=pos.signal.filters_hit,
         stop_distance=pos.stop_distance,
         commission_usd=pos.entry_commission + exit_commission,
@@ -189,7 +198,7 @@ def run_backtest(
     h1 = resample_ohlcv(m1, "H1")
     signals = generate_signals(preset, m5, m15, h1)
 
-    typical = typical_spread(m1)
+    typical_series = expanding_typical_spread(m1)
     spread_frac = (
         preset.spread_fraction_of_stop
         if preset.spread_fraction_of_stop is not None
@@ -243,7 +252,6 @@ def run_backtest(
             result.skips.append(SkipRecord(preset.name, sig.session, sig.signal_time, "news_blackout"))
             continue
 
-        # Fill at NEXT M1 bar open after the signal M5 bar closes
         signal_close = sig.signal_time + timeframe_delta("M5")
         future = m1.index[m1.index >= signal_close]
         if len(future) == 0:
@@ -251,7 +259,6 @@ def run_backtest(
             continue
         entry_time = future[0]
 
-        # One position at a time: skip if this entry would overlap an open trade
         if position_busy_until is not None and entry_time < position_busy_until:
             result.skips.append(
                 SkipRecord(preset.name, sig.session, sig.signal_time, "one_position_at_a_time")
@@ -267,6 +274,8 @@ def run_backtest(
             result.spread_filter_removed += 1
             result.skips.append(SkipRecord(preset.name, sig.session, sig.signal_time, "spread_gt_fraction_of_stop"))
             continue
+
+        typical = typical_spread_at(typical_series, entry_time, fallback=spread_here)
         if stop_dist < defaults.min_stop_vs_typical_spread * max(typical, 1e-12):
             result.spread_filter_removed += 1
             result.skips.append(SkipRecord(preset.name, sig.session, sig.signal_time, "stop_too_small_vs_spread"))
@@ -277,7 +286,7 @@ def run_backtest(
             result.skips.append(SkipRecord(preset.name, sig.session, sig.signal_time, sizing.reason))
             continue
 
-        costs = entry_costs(
+        costs = fill_costs(
             spread_at_bar=spread_here,
             typical=typical,
             lots=sizing.lots,
@@ -285,8 +294,8 @@ def run_backtest(
             scenario=scenario,
             stop_or_news=news.blackout(entry_time),
         )
-        mid_open = float(m1.loc[entry_time, "open"])
-        entry_px = apply_entry_price(mid_open, sig.direction, costs)
+        bid_open = float(m1.loc[entry_time, "open"])
+        entry_px = apply_entry_price(bid_open, sig.direction, costs)
         if sig.direction == "long":
             sl = entry_px - stop_dist
             tp = entry_px + preset.target_r * stop_dist
@@ -311,7 +320,9 @@ def run_backtest(
         )
         session_trade_count[sess_count_key] = session_trade_count.get(sess_count_key, 0) + 1
 
-        trade = _simulate_exit(m1, pos, typical=typical, spec=spec, scenario=scenario, news=news)
+        trade = _simulate_exit(
+            m1, pos, typical_series=typical_series, spec=spec, scenario=scenario, news=news
+        )
         trade = Trade(**{**trade.__dict__, "preset": preset.name})
         result.trades.append(trade)
         position_busy_until = trade.exit_time
