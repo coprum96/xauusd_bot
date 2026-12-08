@@ -1,17 +1,16 @@
-"""One-shot hold-out lock. Preset must be frozen before running."""
+"""One-shot hold-out lock. Preset must be frozen (and PASS) before running."""
 
 from __future__ import annotations
 
-import hashlib
 import json
+import re
 import subprocess
-from dataclasses import asdict
 from pathlib import Path
 
 import pandas as pd
 
 from xauusd_research.config import Paths
-from xauusd_research.strategies.base import Preset, file_content_hash, load_presets
+from xauusd_research.strategies.base import Preset, file_content_hash
 
 
 class HoldoutLockError(RuntimeError):
@@ -37,7 +36,33 @@ def frozen_path(preset_name: str) -> Path:
     return Paths().frozen_dir / f"{preset_name}.json"
 
 
+def _preset_has_pass_verdict(preset_name: str) -> bool:
+    """Require a saved report with an explicit PASS verdict for this preset."""
+    paths = Paths()
+    preset_report = paths.reports_dir / preset_name / "report.md"
+    summary = paths.reports_dir / "summary.md"
+    pattern = re.compile(rf"###\s+{re.escape(preset_name)}\s+—\s+\*\*PASS\*\*|##\s+Verdict:\s+\*\*PASS\*\*")
+    for path in (preset_report, summary):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if path == preset_report and "**PASS**" in text and "Verdict" in text:
+            return True
+        if path == summary and pattern.search(text):
+            return True
+        # summary line form: ### name — **PASS**
+        if f"### {preset_name} — **PASS**" in text:
+            return True
+    return False
+
+
 def freeze_preset(preset: Preset) -> Path:
+    if not _preset_has_pass_verdict(preset.name):
+        raise HoldoutLockError(
+            f"refusing to freeze {preset.name!r}: no PASS verdict in reports/ "
+            f"(expected reports/{preset.name}/report.md or reports/summary.md). "
+            "Only PASS presets may be frozen for hold-out."
+        )
     paths = Paths()
     paths.frozen_dir.mkdir(parents=True, exist_ok=True)
     path = frozen_path(preset.name)
@@ -46,8 +71,8 @@ def freeze_preset(preset: Preset) -> Path:
         "params_hash": preset.params_hash(),
         "frozen_at_utc": pd.Timestamp.now(tz="UTC").isoformat(),
         "git_commit": _git_commit(),
+        "required_verdict": "PASS",
     }
-    # Also store hash of the preset file on disk if present
     preset_file = paths.presets_dir / f"{preset.name}.json"
     if preset_file.is_file():
         payload["config_file_hash"] = file_content_hash(preset_file)
@@ -81,7 +106,6 @@ def _already_ran(preset_name: str, params_hash: str) -> bool:
 def assert_can_run_holdout(preset_name: str) -> tuple[Preset, dict]:
     frozen = load_frozen(preset_name)
     preset = Preset(**frozen["preset"])
-    # Verify on-disk preset still matches freeze
     paths = Paths()
     preset_file = paths.presets_dir / f"{preset_name}.json"
     if preset_file.is_file() and frozen.get("config_file_hash"):
@@ -99,7 +123,7 @@ def assert_can_run_holdout(preset_name: str) -> tuple[Preset, dict]:
 
 def write_holdout_log_entry(*, preset: Preset, extra: dict | None = None) -> None:
     paths = Paths()
-    paths.logs_dir.mkdir(parents=True, exist_ok=True)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
     entry = {
         "timestamp_utc": pd.Timestamp.now(tz="UTC").isoformat(),
         "preset": preset.name,

@@ -9,6 +9,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 
+PLACEHOLDER_MARKERS = ("FILL_FROM_MT5", "FILL_", "TODO", "CHANGEME")
+
 
 @dataclass(frozen=True)
 class InstrumentSpec:
@@ -55,7 +57,6 @@ class ResearchDefaults:
     risk_per_trade_pct: float = 0.5
     train_fraction: float = 0.60
     validation_fraction: float = 0.20
-    # hold-out = remaining 20%
     max_trades_per_session: int = 2
     daily_loss_cap_r: float = 3.0
     consecutive_loss_stop: int = 3
@@ -88,12 +89,18 @@ class Paths:
     data_csv: Path = field(default_factory=lambda: ROOT / "data" / "XAUUSD_M1.csv")
     spec_json: Path = field(default_factory=lambda: ROOT / "config" / "xauusd_spec.json")
     news_csv: Path = field(default_factory=lambda: ROOT / "config" / "news_calendar.csv")
+    split_bounds_json: Path = field(default_factory=lambda: ROOT / "config" / "split_bounds.json")
     presets_dir: Path = field(default_factory=lambda: ROOT / "config" / "presets")
     reports_dir: Path = field(default_factory=lambda: ROOT / "reports")
     logs_dir: Path = field(default_factory=lambda: ROOT / "logs")
-    variants_log: Path = field(default_factory=lambda: ROOT / "logs" / "variants.jsonl")
-    holdout_log: Path = field(default_factory=lambda: ROOT / "logs" / "holdout_log.jsonl")
-    frozen_dir: Path = field(default_factory=lambda: ROOT / "logs" / "frozen")
+    state_dir: Path = field(default_factory=lambda: ROOT / "state")
+    variants_log: Path = field(default_factory=lambda: ROOT / "state" / "variants.jsonl")
+    holdout_log: Path = field(default_factory=lambda: ROOT / "state" / "holdout_log.jsonl")
+    frozen_dir: Path = field(default_factory=lambda: ROOT / "state" / "frozen")
+
+
+class SpecNotReadyError(RuntimeError):
+    pass
 
 
 def load_instrument_spec(path: Path | None = None) -> InstrumentSpec:
@@ -135,3 +142,17 @@ def load_instrument_spec(path: Path | None = None) -> InstrumentSpec:
         commission_per_lot_per_side_usd=float(raw["commission_per_lot_per_side_usd"]),
         notes=str(raw.get("notes", "")),
     )
+
+
+def assert_spec_ready(path: Path | None = None) -> InstrumentSpec:
+    """Refuse research while broker/server placeholders remain."""
+    path = path or Paths().spec_json
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("broker_name", "server_name"):
+        val = str(raw.get(key, ""))
+        if not val or any(m in val for m in PLACEHOLDER_MARKERS):
+            raise SpecNotReadyError(
+                f"instrument spec {path} still has placeholder {key}={val!r}. "
+                "Run `xauusd fill-spec` on the Windows MT5 machine first."
+            )
+    return load_instrument_spec(path)
