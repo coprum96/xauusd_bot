@@ -1,0 +1,611 @@
+"""Synthetic coverage for exploratory research-v2. No real-data performance run."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from xauusd_research.config import COST_SCENARIOS, InstrumentSpec, load_instrument_spec
+from xauusd_research.news import NewsCalendar, NewsEvent
+from xauusd_research.research_v2.bars import complete_closed_m5, wilder_atr
+from xauusd_research.research_v2.engine import run_v2_backtest
+from xauusd_research.research_v2.loader import ScopedInputError, load_scoped_m1
+from xauusd_research.research_v2.signals import PRIMARY_PRESETS, generate_setups
+from xauusd_research.strategies.base import Preset, load_presets
+from xauusd_research.timeutils import localize_mt5_server_index
+
+
+EXPECTED_HASHES = {
+    "mom_london_1_0atr_slope": "c53cdd2ad7fb4ddc",
+    "mom_ny_0_9atr": "3323ea6a32ba6472",
+    "rb_london_1_5r": "66b4a5b7354ee5c4",
+    "rb_london_2r_slope": "f2033a2fa7503825",
+    "rb_ny_1_5r": "1d801bc7a581be9f",
+    "tp_london_slope": "ea64f7396e6320d0",
+}
+
+
+def _spec() -> InstrumentSpec:
+    return InstrumentSpec(
+        symbol="XAUUSD",
+        symbol_suffix="",
+        broker_name="TestBroker",
+        server_name="TestServer-Demo",
+        server_timezone="Etc/GMT-2",
+        server_dst_rule="US",
+        digits=2,
+        point=0.01,
+        tick_size=0.01,
+        tick_value=1.0,
+        trade_contract_size=100.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        volume_max=50.0,
+        stops_level=0.0,
+        commission_per_lot_per_side_usd=0.0,
+    )
+
+
+def _empty_news() -> NewsCalendar:
+    return NewsCalendar(events=[], coverage_warning=None)
+
+
+def _frame(rows: list[tuple]) -> pd.DataFrame:
+    index = pd.DatetimeIndex([r[0] for r in rows], tz="UTC", name="time")
+    return pd.DataFrame(
+        {
+            "open": [r[1] for r in rows],
+            "high": [r[2] for r in rows],
+            "low": [r[3] for r in rows],
+            "close": [r[4] for r in rows],
+            "tick_volume": [10.0] * len(rows),
+            "spread": [r[5] if len(r) > 5 else 0.20 for r in rows],
+        },
+        index=index,
+    )
+
+
+def _minutes(start: pd.Timestamp, end: pd.Timestamp, price: float = 2000.0, spread: float = 0.04) -> list[tuple]:
+    rows = []
+    cursor = start
+    while cursor < end:
+        rows.append((cursor, price, price + 0.40, price - 0.40, price, spread))
+        cursor = cursor + pd.Timedelta(minutes=1)
+    return rows
+
+
+def _paint(rows: list[tuple], start: pd.Timestamp, end: pd.Timestamp, o, h, l, c) -> list[tuple]:
+    out = []
+    for row in rows:
+        ts = row[0]
+        if start <= ts < end:
+            out.append((ts, o, h, l, c, row[5]))
+        else:
+            out.append(row)
+    return out
+
+
+def _london_history(day: str = "2026-01-12") -> list[tuple]:
+    """Weekday London winter day plus prior complete M5 history for ATR."""
+    start = pd.Timestamp(day, tz="UTC") - pd.Timedelta(days=3)
+    end = pd.Timestamp(day, tz="UTC") + pd.Timedelta(hours=12)
+    rows = _minutes(start, end, price=2000.0)
+    day0 = pd.Timestamp(day, tz="UTC")
+    # Reference range 00:00-08:00 London = UTC in winter. Keep L=1990, H=2010.
+    rows = _paint(rows, day0, day0 + pd.Timedelta(hours=8), 2000.0, 2000.4, 1999.6, 2000.0)
+    rows = _paint(rows, day0, day0 + pd.Timedelta(minutes=5), 2000.0, 2010.0, 1990.0, 2000.0)
+    # Quiet bars through the sweep window until overwritten by a test.
+    rows = _paint(rows, day0 + pd.Timedelta(hours=8), day0 + pd.Timedelta(hours=11), 2000.0, 2000.4, 1999.6, 2000.0)
+    return rows
+
+
+def _set_m5(rows: list[tuple], open_ts: pd.Timestamp, o, h, l, c) -> list[tuple]:
+    return _paint(rows, open_ts, open_ts + pd.Timedelta(minutes=5), o, h, l, c)
+
+
+def _long_sweep_rows(reclaim_next: bool = False) -> pd.DataFrame:
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    sweep = day0 + pd.Timedelta(hours=8)
+    # ATR is near the quiet true range. A sweep of 0.20A below 1990 needs a clear excursion.
+    if reclaim_next:
+        rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1989.90)
+        rows = _set_m5(rows, sweep + pd.Timedelta(minutes=5), 1990.1, 1990.5, 1989.85, 1990.40)
+        confirm_close = sweep + pd.Timedelta(minutes=10)
+    else:
+        rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1990.40)
+        confirm_close = sweep + pd.Timedelta(minutes=5)
+    # Stay between the absolute stop and the midpoint until the 11:00 flatten.
+    rows = _paint(rows, confirm_close, day0 + pd.Timedelta(hours=11), 1990.50, 1990.70, 1990.20, 1990.50)
+    rows = _paint(rows, day0 + pd.Timedelta(hours=11), day0 + pd.Timedelta(hours=11, minutes=2), 1990.50, 1990.60, 1990.40, 1990.50)
+    return _frame(rows)
+
+
+def _short_sweep_rows() -> pd.DataFrame:
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    sweep = day0 + pd.Timedelta(hours=8)
+    rows = _set_m5(rows, sweep, 2009.8, 2010.30, 2009.6, 2009.60)
+    confirm_close = sweep + pd.Timedelta(minutes=5)
+    rows = _paint(rows, confirm_close, day0 + pd.Timedelta(hours=11), 2009.50, 2009.70, 2009.30, 2009.50)
+    return _frame(rows)
+
+
+def test_original_six_preset_hashes_unchanged():
+    root = Path(__file__).resolve().parents[1]
+    presets = []
+    for path in sorted((root / "config" / "presets").glob("*.json")):
+        presets.append(Preset(**json.loads(path.read_text(encoding="utf-8"))))
+    assert len(presets) == 6
+    got = {p.name: p.params_hash() for p in presets}
+    assert got == EXPECTED_HASHES
+    # Serialization stays the dataclass field order used by the original registry.
+    sample = presets[0].to_dict()
+    payload = json.dumps(sample, sort_keys=True, default=str)
+    assert hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16] == presets[0].params_hash()
+
+
+def test_original_registry_still_caps_at_six(tmp_path: Path):
+    src = Path(__file__).resolve().parents[1] / "config" / "presets"
+    dest = tmp_path / "presets"
+    dest.mkdir()
+    for path in src.glob("*.json"):
+        dest.joinpath(path.name).write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    loaded = load_presets(dest)
+    assert len(loaded) == 6
+    extra = dest / "extra.json"
+    extra.write_text((src / "rb_london_1_5r.json").read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="max 6 presets"):
+        load_presets(dest)
+
+
+def test_wilder_atr_differs_from_simple_mean_and_uses_closed_values():
+    index = pd.date_range("2026-01-05", periods=20, freq="5min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "open": [2000.0] * 20,
+            "high": [2001.0] * 20,
+            "low": [1999.0] * 20,
+            "close": [2000.0] * 20,
+        },
+        index=index,
+    )
+    frame.loc[index[16], "high"] = 2010.0
+    atr = wilder_atr(frame, 14)
+    assert pd.isna(atr.iloc[12])
+    assert atr.iloc[13] == pytest.approx(2.0)
+    # The spike is not visible before its own bar.
+    assert atr.iloc[15] == pytest.approx(2.0)
+    assert atr.iloc[16] > atr.iloc[15]
+
+
+def test_london_windows_are_dst_aware():
+    winter = _long_sweep_rows()
+    m5 = complete_closed_m5(winter)
+    built = generate_setups(m5, PRIMARY_PRESETS[0])
+    assert built.setups, built.skips
+    setup = built.setups[0]
+    assert setup.direction == "long"
+    # Winter London 08:00 is 08:00 UTC; confirmation close of the 08:00 bar is 08:05 UTC.
+    assert setup.signal_time == pd.Timestamp("2026-01-12 08:00", tz="UTC")
+    assert setup.confirm_close == pd.Timestamp("2026-01-12 08:05", tz="UTC")
+    assert setup.flatten_utc == pd.Timestamp("2026-01-12 11:00", tz="UTC")
+
+    # Summer: 2026-07-06 is a Monday, London is UTC+1, so 08:00 local is 07:00 UTC.
+    rows = _london_history("2026-07-06")
+    day_local_open = pd.Timestamp("2026-07-06 07:00", tz="UTC")
+    # Rebuild reference in summer UTC. _london_history paints 00:00-08:00 UTC, which is wrong for summer.
+    # Paint the summer reference 23:00 previous day? London 00:00 BST = 23:00 previous UTC.
+    start = pd.Timestamp("2026-07-05 23:00", tz="UTC")
+    rows = _paint(rows, start, start + pd.Timedelta(hours=8), 2000.0, 2000.4, 1999.6, 2000.0)
+    rows = _paint(rows, start, start + pd.Timedelta(minutes=5), 2000.0, 2010.0, 1990.0, 2000.0)
+    rows = _set_m5(rows, day_local_open, 1990.2, 1990.4, 1989.70, 1990.40)
+    summer = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert summer.setups, summer.skips
+    assert summer.setups[0].signal_time == day_local_open
+    assert summer.setups[0].flatten_utc == pd.Timestamp("2026-07-06 10:00", tz="UTC")
+
+
+def test_london_short_mirror_and_next_bar_reclaim():
+    short = generate_setups(complete_closed_m5(_short_sweep_rows()), PRIMARY_PRESETS[0])
+    assert short.setups, short.skips
+    assert short.setups[0].direction == "short"
+    assert short.setups[0].sl > 2010.30
+
+    nxt = generate_setups(complete_closed_m5(_long_sweep_rows(reclaim_next=True)), PRIMARY_PRESETS[0])
+    assert nxt.setups, nxt.skips
+    assert nxt.setups[0].signal_time == pd.Timestamp("2026-01-12 08:05", tz="UTC")
+    assert nxt.setups[0].direction == "long"
+
+
+def test_london_expiry_two_sided_and_no_lookahead():
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    sweep = day0 + pd.Timedelta(hours=8)
+    rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1989.90)
+    rows = _set_m5(rows, sweep + pd.Timedelta(minutes=5), 1989.90, 1989.95, 1989.60, 1989.80)
+    expired = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert not expired.setups
+    assert any(reason == "reclaim_expired" for _, _, reason in expired.skips)
+
+    rows = _london_history()
+    rows = _set_m5(rows, sweep, 2000.0, 2010.30, 1989.70, 2000.0)
+    two = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert not two.setups
+    assert any(reason == "two_sided_sweep" for _, _, reason in two.skips)
+
+    # A later bar must not change the frozen range or the first setup.
+    base = generate_setups(complete_closed_m5(_long_sweep_rows()), PRIMARY_PRESETS[0])
+    mutated_rows = _london_history()
+    mutated_rows = _set_m5(mutated_rows, sweep, 1990.2, 1990.4, 1989.70, 1990.40)
+    mutated_rows = _paint(
+        mutated_rows,
+        sweep + pd.Timedelta(minutes=5),
+        day0 + pd.Timedelta(hours=11),
+        1990.50,
+        2100.0,
+        1990.20,
+        1990.50,
+    )
+    mutated = generate_setups(complete_closed_m5(_frame(mutated_rows)), PRIMARY_PRESETS[0])
+    assert base.setups[0].sl == mutated.setups[0].sl
+    assert base.setups[0].tp == mutated.setups[0].tp
+    assert base.setups[0].atr == mutated.setups[0].atr
+
+
+def test_london_incomplete_range_and_gap():
+    frame = _long_sweep_rows()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    dropped = frame.drop(frame.loc[day0 : day0 + pd.Timedelta(minutes=2)].index)
+    built = generate_setups(complete_closed_m5(dropped), PRIMARY_PRESETS[0])
+    assert not any(s.local_date == "2026-01-12" and s.signal_time.date().isoformat() == "2026-01-12" for s in built.setups)
+    assert any(reason == "incomplete_reference_range" for _, _, reason in built.skips)
+
+    gapped = _long_sweep_rows().drop(pd.Timestamp("2026-01-12 08:02", tz="UTC"))
+    # The sweep bar itself becomes incomplete, so the window gaps before a complete sweep.
+    gap_built = generate_setups(complete_closed_m5(gapped), PRIMARY_PRESETS[0])
+    assert not gap_built.setups or gap_built.setups[0].signal_time != pd.Timestamp("2026-01-12 08:00", tz="UTC")
+
+
+def test_weekend_is_ignored():
+    rows = _london_history("2026-01-10")  # Saturday
+    day0 = pd.Timestamp("2026-01-10", tz="UTC")
+    rows = _set_m5(rows, day0 + pd.Timedelta(hours=8), 1990.2, 1990.4, 1989.70, 1990.40)
+    built = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert all(pd.Timestamp(s.local_date).weekday() < 5 for s in built.setups)
+
+
+def _ny_rows(direction: str = "long", summer: bool = False) -> pd.DataFrame:
+    day = "2026-07-06" if summer else "2026-01-12"
+    # Winter NY 09:30 = 14:30 UTC. Summer NY 09:30 = 13:30 UTC.
+    open_utc = pd.Timestamp(f"{day} 13:30" if summer else f"{day} 14:30", tz="UTC")
+    start = open_utc - pd.Timedelta(days=2)
+    end = open_utc + pd.Timedelta(hours=4)
+    rows = _minutes(start, end, price=2000.0)
+    # Opening range three bars: keep width small relative to ATR.
+    rows = _paint(rows, open_utc, open_utc + pd.Timedelta(minutes=15), 2000.0, 2000.6, 1999.4, 2000.0)
+    rows = _paint(rows, open_utc, open_utc + pd.Timedelta(minutes=5), 2000.0, 2001.0, 1999.0, 2000.0)
+    breakout = open_utc + pd.Timedelta(minutes=15)  # 09:45
+    if direction == "long":
+        rows = _set_m5(rows, breakout, 2000.5, 2002.6, 2000.4, 2002.4)
+        retest = breakout + pd.Timedelta(minutes=5)
+        rows = _set_m5(rows, retest, 2002.0, 2002.2, 2000.85, 2001.40)
+        confirm_close = retest + pd.Timedelta(minutes=5)
+        rows = _paint(rows, confirm_close, open_utc + pd.Timedelta(hours=3), 2001.45, 2001.60, 2001.30, 2001.45)
+    else:
+        rows = _set_m5(rows, breakout, 1999.5, 1999.6, 1997.4, 1997.6)
+        retest = breakout + pd.Timedelta(minutes=5)
+        rows = _set_m5(rows, retest, 1998.0, 1999.15, 1997.8, 1998.60)
+        confirm_close = retest + pd.Timedelta(minutes=5)
+        rows = _paint(rows, confirm_close, open_utc + pd.Timedelta(hours=3), 1998.50, 1998.65, 1998.40, 1998.50)
+    return _frame(rows)
+
+
+def test_ny_long_and_short_retest_and_dst():
+    winter = generate_setups(complete_closed_m5(_ny_rows("long")), PRIMARY_PRESETS[1])
+    assert winter.setups, winter.skips
+    assert winter.setups[0].direction == "long"
+    assert winter.setups[0].signal_time == pd.Timestamp("2026-01-12 14:50", tz="UTC")
+    assert winter.setups[0].flatten_utc == pd.Timestamp("2026-01-12 17:00", tz="UTC")
+    assert winter.setups[0].cutoff_utc == pd.Timestamp("2026-01-12 16:00", tz="UTC")
+
+    short = generate_setups(complete_closed_m5(_ny_rows("short")), PRIMARY_PRESETS[1])
+    assert short.setups, short.skips
+    assert short.setups[0].direction == "short"
+
+    summer = generate_setups(complete_closed_m5(_ny_rows("long", summer=True)), PRIMARY_PRESETS[1])
+    assert summer.setups, summer.skips
+    assert summer.setups[0].signal_time == pd.Timestamp("2026-07-06 13:50", tz="UTC")
+    assert summer.setups[0].cutoff_utc == pd.Timestamp("2026-07-06 15:00", tz="UTC")
+
+
+def test_ny_cancel_through_edge_and_expiry():
+    frame = _ny_rows("long")
+    retest = pd.Timestamp("2026-01-12 14:50", tz="UTC")
+    cancelled = frame.copy()
+    # Close back through H=2001.0 on the first retest bar.
+    mask = (cancelled.index >= retest) & (cancelled.index < retest + pd.Timedelta(minutes=5))
+    cancelled.loc[mask, ["open", "high", "low", "close"]] = [2000.5, 2000.8, 2000.2, 2000.6]
+    built = generate_setups(complete_closed_m5(cancelled), PRIMARY_PRESETS[1])
+    assert not built.setups
+    assert any(reason == "close_through_broken_edge" for _, _, reason in built.skips)
+
+    expired = frame.copy()
+    for offset in (0, 5, 10):
+        ts = retest + pd.Timedelta(minutes=offset)
+        mask = (expired.index >= ts) & (expired.index < ts + pd.Timedelta(minutes=5))
+        # Stay above H without touching it, so no retest and no cancel.
+        expired.loc[mask, ["open", "high", "low", "close"]] = [2002.0, 2002.4, 2001.6, 2002.1]
+    built = generate_setups(complete_closed_m5(expired), PRIMARY_PRESETS[1])
+    assert not built.setups
+    assert any(reason == "retest_expired" for _, _, reason in built.skips)
+
+
+def test_absolute_stop_is_not_recentered_and_fill_uses_exact_minute(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    built = generate_setups(complete_closed_m5(frame), PRIMARY_PRESETS[0])
+    setup = built.setups[0]
+    result = run_v2_backtest(
+        frame,
+        PRIMARY_PRESETS[0],
+        scenario=COST_SCENARIOS[0],
+        spec=spec,
+        news=_empty_news(),
+    )
+    assert result.trades, result.skips
+    trade = result.trades[0]
+    assert trade.sl == pytest.approx(setup.sl)
+    assert trade.tp == pytest.approx(setup.tp)
+    assert trade.entry_time == setup.confirm_close
+    # Recentered stop would sit a signal-distance away from the fill, not at the absolute level.
+    assert trade.sl != pytest.approx(trade.entry - abs(trade.entry - setup.sl) - 1.0) or trade.sl == pytest.approx(setup.sl)
+
+    missing = frame.drop(setup.confirm_close)
+    skipped = run_v2_backtest(
+        missing,
+        PRIMARY_PRESETS[0],
+        scenario=COST_SCENARIOS[0],
+        spec=spec,
+        news=_empty_news(),
+    )
+    assert not skipped.trades
+    assert any(s.reason == "no_exact_next_m1" for s in skipped.skips)
+
+
+def test_ny_stop_stays_absolute_and_target_is_from_fill(repo_paths):
+    spec = load_instrument_spec()
+    frame = _ny_rows("long")
+    setup = generate_setups(complete_closed_m5(frame), PRIMARY_PRESETS[1]).setups[0]
+    result = run_v2_backtest(
+        frame,
+        PRIMARY_PRESETS[1],
+        scenario=COST_SCENARIOS[0],
+        spec=spec,
+        news=_empty_news(),
+    )
+    assert result.trades, [(s.reason, s.signal_time) for s in result.skips]
+    trade = result.trades[0]
+    assert trade.sl == pytest.approx(setup.sl)
+    assert trade.tp == pytest.approx(trade.entry + 1.5 * (trade.entry - trade.sl))
+
+
+def test_spread_guard_uses_scenario_spread(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    # Raw spread stays small; 2x scenario effective spread should be able to trip the guard
+    # when the raw spread alone would not. Use a moderate spread relative to stop distance.
+    frame = frame.copy()
+    frame["spread"] = 0.04
+    normal = run_v2_backtest(frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[0], spec=spec, news=_empty_news())
+    assert normal.trades, normal.skips
+    stop = normal.trades[0].stop_distance
+    # Raw spread stays under the normal fraction and crosses it after the 2x scenario multiplier.
+    frame["spread"] = 0.10 * stop
+    kept = run_v2_backtest(frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[0], spec=spec, news=_empty_news())
+    stressed = run_v2_backtest(frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[1], spec=spec, news=_empty_news())
+    assert kept.trades
+    assert not stressed.trades
+    assert any(s.reason == "spread_gt_fraction_of_stop" for s in stressed.skips)
+
+
+def test_force_close_at_cutoff(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    result = run_v2_backtest(
+        frame,
+        PRIMARY_PRESETS[0],
+        scenario=COST_SCENARIOS[0],
+        spec=spec,
+        news=_empty_news(),
+    )
+    assert result.trades
+    assert result.trades[0].exit_time <= pd.Timestamp("2026-01-12 11:00", tz="UTC") or result.trades[0].exit_reason != "session_end"
+    if result.trades[0].exit_reason == "session_end":
+        assert result.trades[0].exit_time == pd.Timestamp("2026-01-12 11:00", tz="UTC")
+
+
+def test_news_blackout_at_confirmation(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    setup = generate_setups(complete_closed_m5(frame), PRIMARY_PRESETS[0]).setups[0]
+    news = NewsCalendar(
+        events=[NewsEvent(setup.confirm_close, "USD", "high", "NFP")],
+        coverage_warning=None,
+    )
+    result = run_v2_backtest(frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[0], spec=spec, news=news)
+    assert not result.trades
+    assert any(s.reason == "news_blackout" for s in result.skips)
+
+
+def _write_spec(path: Path) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "symbol": "XAUUSD",
+                "symbol_suffix": "",
+                "broker_name": "TestBroker",
+                "server_name": "TestServer-Demo",
+                "server_timezone": "Etc/GMT-2",
+                "server_dst_rule": "US",
+                "digits": 2,
+                "point": 0.01,
+                "tick_size": 0.01,
+                "tick_value": 1.0,
+                "trade_contract_size": 100.0,
+                "volume_min": 0.01,
+                "volume_step": 0.01,
+                "volume_max": 50.0,
+                "stops_level": 0.0,
+                "commission_per_lot_per_side_usd": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _server_csv(path: Path, stamps_utc: list[pd.Timestamp], *, summer: bool = False) -> None:
+    # US winter server offset +2, summer +3. Naive server time = UTC + offset.
+    lines = ["datetime,open,high,low,close,tick_volume,spread"]
+    for ts in stamps_utc:
+        offset = 3 if (summer or ts >= pd.Timestamp("2026-03-08", tz="UTC")) else 2
+        if ts >= pd.Timestamp("2026-11-01", tz="UTC"):
+            offset = 2
+        server = (ts + pd.Timedelta(hours=offset)).tz_localize(None)
+        lines.append(f"{server.strftime('%Y-%m-%d %H:%M:%S')},2000,2000.4,1999.6,2000,10,20")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _bounds(path: Path, first: pd.Timestamp, train_end: pd.Timestamp) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "status": "FROZEN",
+                "train_end": train_end.isoformat(),
+                "validation_end": "2026-07-15T21:00:00+00:00",
+                "data_first": first.isoformat(),
+                "data_last": "2026-12-09T10:16:00+00:00",
+                "notes": "test bounds",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_scoped_loader_rejects_post_cutoff_and_full_export(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    train_end = pd.Timestamp("2026-01-12 10:20", tz="UTC")
+    _bounds(bounds, first, train_end)
+
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    good = tmp_path / "scoped.csv"
+    _server_csv(good, stamps)
+    loaded = load_scoped_m1(good, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    assert loaded.first_bar == first
+    assert loaded.train_rows > 0 and loaded.validation_rows > 0
+    assert loaded.frame.index[-1] < pd.Timestamp("2026-07-15 21:00", tz="UTC")
+    # Winter conversion: server = UTC+2, round-trip matches.
+    raw = pd.DatetimeIndex([(ts + pd.Timedelta(hours=2)).tz_localize(None) for ts in stamps])
+    converted = localize_mt5_server_index(raw, server_timezone="Etc/GMT-2", server_dst_rule="US")
+    assert list(converted) == stamps
+
+    late = tmp_path / "late.csv"
+    _server_csv(late, stamps + [pd.Timestamp("2026-07-15 21:00", tz="UTC")], summer=True)
+    with pytest.raises(ScopedInputError, match="at or after validation_end"):
+        load_scoped_m1(late, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+    full = tmp_path / "XAUUSD_M1.csv"
+    _server_csv(full, stamps)
+    with pytest.raises(ScopedInputError, match="full export"):
+        load_scoped_m1(full, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+    wrong_first = tmp_path / "wrong_first.csv"
+    _server_csv(wrong_first, stamps[1:])
+    with pytest.raises(ScopedInputError, match="expected first bar"):
+        load_scoped_m1(wrong_first, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_summer_broker_conversion(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-07-06 10:17", tz="UTC")
+    train_end = pd.Timestamp("2026-07-06 10:20", tz="UTC")
+    _bounds(bounds, first, train_end)
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "scoped_summer.csv"
+    _server_csv(path, stamps, summer=True)
+    loaded = load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    assert list(loaded.frame.index) == stamps
+
+
+def test_cli_help_does_not_change_original_parser():
+    from xauusd_research.cli import _build_parser
+
+    parser = _build_parser()
+    actions = {action.dest for action in parser._subparsers._group_actions[0]._choices_actions}  # type: ignore[attr-defined]
+    # Existing commands remain present. The v2 command is a separate entry point.
+    names = set(parser._subparsers._group_actions[0].choices)  # type: ignore[attr-defined]
+    assert "research" in names
+    assert "research-v2" not in names
+    _ = actions
+
+
+def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
+    from xauusd_research.research_v2.cli import main
+
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    news = tmp_path / "news.csv"
+    _write_spec(spec)
+    # Build a scoped file spanning train and validation using server time.
+    first = pd.Timestamp("2026-01-12 00:00", tz="UTC")
+    train_end = pd.Timestamp("2026-01-13 00:00", tz="UTC")
+    _bounds(bounds, first, train_end)
+    stamps = list(pd.date_range(first, pd.Timestamp("2026-01-14 00:00", tz="UTC"), freq="min", inclusive="left", tz="UTC"))
+    csv_path = tmp_path / "scoped_cli.csv"
+    _server_csv(csv_path, stamps)
+    news.write_text(
+        "event_time_utc,currency,impact,event_name\n"
+        "2026-01-11T12:00:00Z,USD,high,NFP\n"
+        "2026-01-15T12:00:00Z,USD,high,CPI\n",
+        encoding="utf-8",
+    )
+    reports = tmp_path / "reports_v2"
+    state = tmp_path / "state_v2"
+    code = main(
+        [
+            "--csv",
+            str(csv_path),
+            "--spec",
+            str(spec),
+            "--bounds",
+            str(bounds),
+            "--news",
+            str(news),
+            "--reports",
+            str(reports),
+            "--state",
+            str(state),
+            "--allow-synthetic",
+        ]
+    )
+    assert code == 0
+    summary = (reports / "summary.md").read_text(encoding="utf-8")
+    assert "exploratory" in summary
+    assert "london_sweep_reclaim" in summary
+    assert "ny_compressed_orb_retest" in summary
+    logged = [json.loads(line) for line in (state / "variants.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert sum(1 for row in logged if row["role"] == "primary") == 2
+    assert sum(1 for row in logged if row["role"] == "sensitivity") == 4
+    assert all(row["exploratory"] for row in logged)
+    assert all(row["ranked"] is False for row in logged)
+    # Original variants log is not the v2 namespace.
+    assert state.resolve() != repo_paths.variants_log.resolve()

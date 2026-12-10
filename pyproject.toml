@@ -21,6 +21,7 @@ dev = ["pytest>=7.4"]
 [project.scripts]
 xauusd = "xauusd_research.cli:main"
 xau-holdout = "xauusd_research.cli:holdout_main"
+xauusd-research-v2 = "xauusd_research.research_v2.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
