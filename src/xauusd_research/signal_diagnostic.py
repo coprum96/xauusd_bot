@@ -146,8 +146,9 @@ def convert_scoped_frame(frame: pd.DataFrame, spec_path: Path | None = None) -> 
             if str(out.index.tz) not in ("UTC", "UTC+00:00"):
                 out.index = out.index.tz_convert("UTC")
             _reject_duplicate_timestamps(out.index)
+            out = out.sort_index()
             validate_candles(out)
-            return out.sort_index()
+            return out
 
     spec = load_instrument_spec(spec_path)
     raw_server_time = "date" in frame.columns and "time" in frame.columns

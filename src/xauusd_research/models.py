@@ -31,12 +31,25 @@ def validate_candles(frame: pd.DataFrame) -> None:
     missing = [c for c in CANDLE_COLUMNS if c not in frame.columns]
     if missing:
         raise ValueError(f"candle frame missing columns: {missing}")
-    if frame.index.tz is None:
+    tz = getattr(frame.index, "tz", None)
+    if tz is None:
         raise ValueError("candle index must be tz-aware UTC")
-    if str(frame.index.tz) not in ("UTC", "UTC+00:00"):
+    if str(tz) not in ("UTC", "UTC+00:00"):
         # Accept any UTC-equivalent
-        if getattr(frame.index.tz, "key", None) != "UTC" and frame.index.tz.utcoffset(None) != pd.Timedelta(0):
+        if getattr(tz, "key", None) != "UTC" and tz.utcoffset(None) != pd.Timedelta(0):
             raise ValueError("candle index must be UTC")
+    if not frame.index.is_monotonic_increasing:
+        raise ValueError("candle index must be monotonic increasing")
+    if not frame.index.is_unique:
+        raise ValueError("candle index must be unique")
+    n = len(frame)
+    if n:
+        for col in ("open", "high", "low", "close"):
+            missing_n = int(frame[col].isna().sum())
+            if missing_n / n > 0.001:
+                raise ValueError(
+                    f"candle {col} is NaN for {missing_n}/{n} rows, more than 0.1%"
+                )
 
 
 @dataclass(frozen=True)
