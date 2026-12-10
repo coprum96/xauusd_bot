@@ -60,6 +60,21 @@ def generate_signals(preset: Preset, m5: pd.DataFrame, m15: pd.DataFrame, h1: pd
     raise ValueError(f"unknown family {preset.family}")
 
 
+def _bars_until_session_end(m1: pd.DataFrame, entry_time: pd.Timestamp, session_end: pd.Timestamp) -> pd.DataFrame:
+    """Bars from entry_time inclusive through the first bar >= session_end (the old break point)."""
+    start = int(m1.index.searchsorted(entry_time, side="left"))
+    n = len(m1.index)
+    if start >= n:
+        return m1.iloc[0:0]
+    end = int(m1.index.searchsorted(session_end, side="left"))
+    if end < start:
+        # session_end is before entry: the first walked bar is already past the cutoff
+        return m1.iloc[start : start + 1]
+    if end < n:
+        return m1.iloc[start : end + 1]
+    return m1.iloc[start:]
+
+
 def _simulate_exit(
     m1: pd.DataFrame,
     pos: _OpenPos,
@@ -70,25 +85,32 @@ def _simulate_exit(
     news: NewsCalendar,
 ) -> Trade:
     direction = pos.signal.direction
-    bars = m1.loc[m1.index >= pos.entry_time]
+    bars = _bars_until_session_end(m1, pos.entry_time, pos.session_end)
     exit_time = pos.entry_time
     exit_bid = pos.entry
     exit_reason = "session_end"
     is_stop = False
     exit_spread = pos.spread_at_entry
 
-    for ts, row in bars.iterrows():
-        bid_o = float(row["open"])
-        bid_h = float(row["high"])
-        bid_l = float(row["low"])
-        spread = float(row["spread"]) * scenario.spread_mult
+    opens = bars["open"].to_numpy()
+    highs = bars["high"].to_numpy()
+    lows = bars["low"].to_numpy()
+    closes = bars["close"].to_numpy()
+    spreads = bars["spread"].to_numpy()
+    index = bars.index
+
+    for i in range(len(bars)):
+        ts = index[i]
+        bid_o = float(opens[i])
+        bid_h = float(highs[i])
+        bid_l = float(lows[i])
+        spread = float(spreads[i]) * scenario.spread_mult
 
         if ts >= pos.session_end:
             exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "session_end", False, spread
             break
 
         if direction == "long":
-            # Long SL/TP against bid
             if bid_o <= pos.sl:
                 exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
                 break
@@ -107,8 +129,7 @@ def _simulate_exit(
                 exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp, "TP", False, spread
                 break
         else:
-            # Short SL/TP against ask = bid + spread
-            ask_o, ask_h, ask_l, _ = short_ask_ohlc(bid_o, bid_h, bid_l, float(row["close"]), spread)
+            ask_o, ask_h, ask_l, _ = short_ask_ohlc(bid_o, bid_h, bid_l, float(closes[i]), spread)
             if ask_o >= pos.sl:
                 exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
                 break
@@ -118,7 +139,6 @@ def _simulate_exit(
             hit_sl = ask_h >= pos.sl
             hit_tp = ask_l <= pos.tp
             if hit_sl and hit_tp:
-                # SL at ask level → store bid equivalent for fill path
                 exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, spread
                 break
             if hit_sl:
@@ -188,6 +208,9 @@ def run_backtest(
     spec: InstrumentSpec | None = None,
     news: NewsCalendar | None = None,
 ) -> BacktestResult:
+    from xauusd_research.progress import note_backtest
+
+    note_backtest()
     defaults = ResearchDefaults()
     scenario = scenario or COST_SCENARIOS[0]
     spec = spec or load_instrument_spec()
@@ -253,11 +276,11 @@ def run_backtest(
             continue
 
         signal_close = sig.signal_time + timeframe_delta("M5")
-        future = m1.index[m1.index >= signal_close]
-        if len(future) == 0:
+        idx = int(m1.index.searchsorted(signal_close, side="left"))
+        if idx >= len(m1.index):
             result.skips.append(SkipRecord(preset.name, sig.session, sig.signal_time, "no_next_bar"))
             continue
-        entry_time = future[0]
+        entry_time = m1.index[idx]
 
         if position_busy_until is not None and entry_time < position_busy_until:
             result.skips.append(

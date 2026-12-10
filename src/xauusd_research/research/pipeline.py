@@ -25,6 +25,7 @@ from xauusd_research.research.selection import select_preset
 from xauusd_research.research.splits import SplitBounds
 from xauusd_research.research.variants import append_variant, count_variants
 from xauusd_research.research.walkforward import run_walk_forward
+from xauusd_research.progress import begin, done, finished, presets_in_config, stage
 from xauusd_research.strategies.base import Preset, load_presets, write_default_presets
 
 
@@ -41,6 +42,8 @@ def run_research(
     reports_dir.mkdir(parents=True, exist_ok=True)
     write_default_presets()
     presets = presets or load_presets()
+    n_presets = presets_in_config()
+    begin(n_presets)
 
     spec = assert_spec_ready()
     news = load_news_calendar(data_start=bounds.first, data_end=bounds.last)
@@ -65,12 +68,13 @@ def run_research(
     table_rows: list[dict[str, Any]] = []
     verdicts: list[dict[str, Any]] = []
 
-    for preset in presets:
+    for i, preset in enumerate(presets, start=1):
         preset_dir = reports_dir / preset.name
         preset_dir.mkdir(parents=True, exist_ok=True)
 
         # Three cost scenarios on train and validation
         scenario_stats: dict[str, Any] = {}
+        stage(i, preset.name, "cost_scenarios")
         for scenario in COST_SCENARIOS:
             tr = run_backtest(train, preset, scenario=scenario, spec=spec, news=news)
             va = run_backtest(validation, preset, scenario=scenario, spec=spec, news=news)
@@ -86,12 +90,15 @@ def run_research(
         normal = scenario_stats["normal"]
         stress = scenario_stats["2x_spread"]
 
+        stage(i, preset.name, "walk_forward")
         wf = run_walk_forward(
             m1_research, preset, scenario=COST_SCENARIOS[0], spec=spec, news=news
         )
         combined_trades = normal["train_trades"] + normal["val_trades"]
+        stage(i, preset.name, "bootstrap")
         boot = bootstrap_trades(combined_trades)
         mc = monte_carlo_order(combined_trades)
+        stage(i, preset.name, "parameter_stability")
         stable, grid = parameter_stability(m1_research, preset, spec=spec, news=news)
         luck = luck_exposure(combined_trades)
 
@@ -190,6 +197,8 @@ def run_research(
         for r in selection.reasons:
             lines.append(f"- {r}")
         write_summary_md(preset_dir / "report.md", lines)
+        stage(i, preset.name, "report")
+        done(i, selection.verdict)
 
         verdicts.append(
             {
@@ -247,6 +256,7 @@ def run_research(
         )
 
     write_summary_md(reports_dir / "summary.md", summary_lines)
+    finished(str(reports_dir / "summary.md"))
 
     # CSV table
     import csv
