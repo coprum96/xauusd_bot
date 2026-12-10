@@ -1,0 +1,52 @@
+Execution diagnostic (train and validation only)
+git commit: 1808223a82b7b62382241142a8eb067897bd2f16
+git dirty: no
+input CSV: /Users/stas/Workspace/xauusd/data/XAUUSD_M1.csv
+input SHA256: a02e8cf807855b700ee4a779d550a00775ef66d50986ddb0e32aebc6ea92f1e8
+CSV rows: 707374
+research rows: 563898
+research date range: 2024-12-09 10:17:00+00:00 -> 2026-07-15 20:59:00+00:00
+research rows with missing close: 0
+frozen train_end: 2026-02-19 22:00:00+00:00
+frozen validation_end: 2026-07-15 21:00:00+00:00
+frozen data_first: 2024-12-09 10:17:00+00:00
+frozen data_last: 2026-12-09 10:16:00+00:00
+train: rows=422672 tz=UTC first=2024-12-09 10:17:00+00:00 last=2026-02-19 21:59:00+00:00 close_nan=0
+validation: rows=141226 tz=UTC first=2026-02-19 22:00:00+00:00 last=2026-07-15 20:59:00+00:00 close_nan=0
+
+preset rb_london_1_5r settings hash: dc0cc1f72f6a2b50fb94ff69cffd990849629b3952d8372cc8c2dbf1da6493d5
+preset rb_london_1_5r params hash: 66b4a5b7354ee5c4
+rb_london_1_5r train: generate_signals=337 signals_seen=337 trades=279 skips=58
+  skip first_minutes_after_open: 51
+  skip post_loss_streak_block: 6
+  skip spread_gt_fraction_of_stop: 1
+  signals_seen = trades + skips: yes
+  funnel production_signals=337 difference=0
+rb_london_1_5r validation: generate_signals=108 signals_seen=108 trades=90 skips=18
+  skip first_minutes_after_open: 16
+  skip post_loss_streak_block: 2
+  signals_seen = trades + skips: yes
+  funnel production_signals=108 difference=0
+
+preset mom_ny_0_9atr settings hash: 82416002e595e021b011b124e0c4e123f1fcce7e64e86932ab73334816ee313b
+preset mom_ny_0_9atr params hash: 3323ea6a32ba6472
+mom_ny_0_9atr train: generate_signals=1270 signals_seen=1270 trades=448 skips=822
+  skip first_minutes_after_open: 39
+  skip friday_late: 231
+  skip max_trades_per_session: 351
+  skip news_blackout: 41
+  skip one_position_at_a_time: 22
+  skip post_loss_streak_block: 136
+  skip spread_gt_fraction_of_stop: 2
+  signals_seen = trades + skips: yes
+  funnel production_signals=1270 difference=0
+mom_ny_0_9atr validation: generate_signals=415 signals_seen=415 trades=153 skips=262
+  skip first_minutes_after_open: 17
+  skip friday_late: 75
+  skip max_trades_per_session: 110
+  skip news_blackout: 11
+  skip one_position_at_a_time: 3
+  skip post_loss_streak_block: 46
+  signals_seen = trades + skips: yes
+  funnel production_signals=415 difference=0
+
