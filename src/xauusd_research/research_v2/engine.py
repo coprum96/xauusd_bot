@@ -77,13 +77,11 @@ def run_v2_backtest(
             _skip(result, setup, preset.name, setup.signal_time, "daily_loss_cap")
             continue
 
-        if defaults.avoid_friday_late and (
-            is_friday_late_israel(setup.confirm_close) or is_friday_late_israel(setup.signal_time)
-        ):
+        if defaults.avoid_friday_late and is_friday_late_israel(setup.confirm_close):
             _skip(result, setup, preset.name, setup.signal_time, "friday_late")
             continue
 
-        if news.blackout(setup.confirm_close) or news.blackout(setup.signal_time):
+        if news.blackout(setup.confirm_close):
             _skip(result, setup, preset.name, setup.signal_time, "news_blackout")
             continue
 
@@ -254,10 +252,22 @@ def run_v2_backtest(
             tp = entry_px + setup.target_r * stop_dist if setup.direction == "long" else entry_px - setup.target_r * stop_dist
 
         carry = setup.flatten_utc
+        exit_frame = m1
+        segment_end = None
         if train_end is not None and entry_time < train_end:
-            carry = min(carry, train_end)
-        if validation_end is not None:
-            carry = min(carry, validation_end)
+            segment_end = train_end
+        elif validation_end is not None and entry_time < validation_end:
+            segment_end = validation_end
+        if segment_end is not None:
+            exit_frame = m1.loc[m1.index < segment_end]
+            if exit_frame.empty or entry_time not in exit_frame.index:
+                _skip(result, setup, preset.name, setup.signal_time, "segment_end")
+                continue
+            if carry >= segment_end:
+                carry = exit_frame.index[-1]
+        if validation_end is not None and entry_time >= validation_end:
+            _skip(result, setup, preset.name, setup.signal_time, "segment_end")
+            continue
 
         signal = Signal(
             session=setup.session,
@@ -285,8 +295,14 @@ def run_v2_backtest(
             session_end=carry,
         )
         trade = _simulate_exit(
-            m1, pos, typical_series=typical_series, spec=spec, scenario=scenario, news=news
+            exit_frame, pos, typical_series=typical_series, spec=spec, scenario=scenario, news=news
         )
+        if segment_end is not None and trade.exit_time >= segment_end:
+            _skip(result, setup, preset.name, setup.signal_time, "segment_end")
+            continue
+        if train_end is not None and trade.entry_time < train_end and trade.exit_time >= train_end:
+            _skip(result, setup, preset.name, setup.signal_time, "segment_end")
+            continue
         trade = Trade(**{**trade.__dict__, "preset": preset.name, "sl": sl, "tp": tp, "stop_distance": stop_dist})
         result.trades.append(trade)
         position_busy_until = trade.exit_time

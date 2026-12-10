@@ -211,12 +211,20 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
         high = float(ranged["high"].max())
         low = float(ranged["low"].min())
         flatten = _local_stamp(day, 11, 0, tz)
-        cutoff = flatten
+        cutoff = _local_stamp(day, 10, 0, tz)
 
-        first_sweep = None
+        def _two_sided(parts: list[tuple[pd.Timestamp, pd.Series]]) -> bool:
+            saw_low = any(float(item[1]["low"]) < low for item in parts)
+            saw_high = any(float(item[1]["high"]) > high for item in parts)
+            return saw_low and saw_high
+
+        formed = None
         gap_before = False
         prev_expected = range_opens[-1]
-        for ts in sweep_opens:
+        index = 0
+        saw_sweep = False
+        while index < len(sweep_opens):
+            ts = sweep_opens[index]
             row = bar_at(m5, ts)
             if row is None or not contiguous(prev_expected, ts):
                 gap_before = True
@@ -224,75 +232,77 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
             prev_expected = ts
             a_val = _atr_before(m5, atr, ts)
             if a_val is None:
+                index += 1
                 continue
             long_sweep = float(row["low"]) <= low - preset.sweep_atr * a_val
             short_sweep = float(row["high"]) >= high + preset.sweep_atr * a_val
-            if long_sweep or short_sweep:
-                first_sweep = (ts, row, a_val, long_sweep, short_sweep)
-                break
-        if gap_before and first_sweep is None:
-            built.skips.append((preset.name, marker, "bar_gap"))
-            continue
-        if first_sweep is None:
-            built.skips.append((preset.name, marker, "no_signal"))
-            continue
-
-        ts, row, a_val, long_sweep, short_sweep = first_sweep
-        setup_times = list(range_opens) + [ts]
-        if _spans_split(setup_times, train_end):
-            built.skips.append((preset.name, ts, "split_boundary"))
-            continue
-
-        bars = [(ts, row)]
-        confirmed = None
-        direction = None
-        if long_sweep and short_sweep:
-            built.skips.append((preset.name, ts, "two_sided_sweep"))
-            continue
-        direction = "long" if long_sweep else "short"
-
-        def _two_sided(parts: list[tuple[pd.Timestamp, pd.Series]], atr_fixed: float) -> bool:
-            saw_low = any(float(item[1]["low"]) <= low - preset.sweep_atr * atr_fixed for item in parts)
-            saw_high = any(float(item[1]["high"]) >= high + preset.sweep_atr * atr_fixed for item in parts)
-            return saw_low and saw_high
-
-        close = float(row["close"])
-        if low < close < high:
-            confirmed = (ts, row)
-        else:
-            nxt = ts + pd.Timedelta(minutes=5)
-            nxt_row = bar_at(m5, nxt)
-            if nxt_row is None or not contiguous(ts, nxt):
-                built.skips.append((preset.name, ts, "reclaim_expired"))
+            if not (long_sweep or short_sweep):
+                index += 1
                 continue
-            bars.append((nxt, nxt_row))
-            setup_times.append(nxt)
+            saw_sweep = True
+            setup_times = list(range_opens) + [ts]
             if _spans_split(setup_times, train_end):
                 built.skips.append((preset.name, ts, "split_boundary"))
-                continue
-            nxt_close = float(nxt_row["close"])
-            if low < nxt_close < high:
-                confirmed = (nxt, nxt_row)
+                formed = "stop"
+                break
+            bars = [(ts, row)]
+            if long_sweep and short_sweep or _two_sided(bars):
+                built.skips.append((preset.name, ts, "two_sided_sweep"))
+                formed = "stop"
+                break
+            direction = "long" if long_sweep else "short"
+            confirmed = None
+            close = float(row["close"])
+            expired = False
+            if low < close < high:
+                confirmed = (ts, row)
             else:
-                built.skips.append((preset.name, ts, "reclaim_expired"))
+                nxt = ts + pd.Timedelta(minutes=5)
+                nxt_row = bar_at(m5, nxt)
+                if nxt_row is None or not contiguous(ts, nxt):
+                    built.skips.append((preset.name, ts, "reclaim_expired"))
+                    expired = True
+                else:
+                    bars.append((nxt, nxt_row))
+                    setup_times.append(nxt)
+                    if _spans_split(setup_times, train_end):
+                        built.skips.append((preset.name, ts, "split_boundary"))
+                        formed = "stop"
+                        break
+                    nxt_close = float(nxt_row["close"])
+                    if low < nxt_close < high:
+                        confirmed = (nxt, nxt_row)
+                    else:
+                        built.skips.append((preset.name, ts, "reclaim_expired"))
+                        expired = True
+                    if nxt in sweep_opens:
+                        prev_expected = nxt
+            if formed == "stop":
+                break
+            if _two_sided(bars):
+                built.skips.append((preset.name, ts, "two_sided_sweep"))
+                formed = "stop"
+                break
+            if expired or confirmed is None:
+                # Resume after the bars examined for this expired sweep.
+                if len(bars) > 1 and bars[-1][0] in sweep_opens:
+                    index = sweep_opens.index(bars[-1][0]) + 1
+                    prev_expected = bars[-1][0]
+                else:
+                    index += 1
                 continue
 
-        if _two_sided(bars, a_val):
-            built.skips.append((preset.name, ts, "two_sided_sweep"))
-            continue
-
-        confirm_ts, confirm_row = confirmed
-        confirm_close = confirm_ts + pd.Timedelta(minutes=5)
-        if direction == "long":
-            extreme = min(float(item[1]["low"]) for item in bars)
-            sl = extreme - preset.stop_buffer_atr * a_val
-        else:
-            extreme = max(float(item[1]["high"]) for item in bars)
-            sl = extreme + preset.stop_buffer_atr * a_val
-        tp = (high + low) / 2.0
-        local_date = str(confirm_ts.tz_convert(tz).date())
-        built.setups.append(
-            V2Setup(
+            confirm_ts, confirm_row = confirmed
+            confirm_close = confirm_ts + pd.Timedelta(minutes=5)
+            if direction == "long":
+                extreme = min(float(item[1]["low"]) for item in bars)
+                sl = extreme - preset.stop_buffer_atr * a_val
+            else:
+                extreme = max(float(item[1]["high"]) for item in bars)
+                sl = extreme + preset.stop_buffer_atr * a_val
+            tp = (high + low) / 2.0
+            local_date = str(confirm_ts.tz_convert(tz).date())
+            formed = V2Setup(
                 preset=preset.name,
                 session=preset.name,
                 direction=direction,
@@ -310,8 +320,19 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
                 timezone=preset.timezone,
                 max_stop_atr=preset.max_stop_atr,
             )
-        )
-        _ = confirm_row
+            _ = confirm_row
+            break
+
+        if isinstance(formed, V2Setup):
+            built.setups.append(formed)
+            continue
+        if formed == "stop":
+            continue
+        if gap_before:
+            built.skips.append((preset.name, marker, "bar_gap"))
+            continue
+        if not saw_sweep:
+            built.skips.append((preset.name, marker, "no_signal"))
     return built
 
 

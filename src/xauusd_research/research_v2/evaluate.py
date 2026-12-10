@@ -23,6 +23,40 @@ from xauusd_research.research_v2.loader import ScopedLoad
 from xauusd_research.research_v2.signals import PRIMARY_PRESETS, V2Preset, sensitivity_presets
 
 
+def scoped_news_coverage(
+    path: Path,
+    *,
+    data_start: pd.Timestamp,
+    data_end: pd.Timestamp,
+) -> str | None:
+    """Warn when scoped news coverage has endpoint gaps or missing events inside the range."""
+    calendar = load_news_calendar(path, data_start=data_start, data_end=data_end)
+    if not Path(path).is_file():
+        return calendar.coverage_warning or f"news calendar missing: {path}"
+    frame = pd.read_csv(path)
+    cols = {c.lower().strip(): c for c in frame.columns}
+    if "event_time_utc" not in cols:
+        return "news calendar missing event_time_utc"
+    parsed = pd.to_datetime(frame[cols["event_time_utc"]], utc=True, errors="coerce")
+    if parsed.isna().any():
+        return "news calendar has missing events"
+    times = sorted(pd.Timestamp(ts).tz_convert("UTC") for ts in parsed)
+    start = pd.Timestamp(data_start).tz_convert("UTC")
+    end = pd.Timestamp(data_end).tz_convert("UTC")
+    if calendar.coverage_warning:
+        return calendar.coverage_warning
+    inside = [ts for ts in times if start - pd.Timedelta(days=7) <= ts <= end + pd.Timedelta(days=7)]
+    if not inside:
+        return "news calendar has missing events inside the scoped range"
+    anchors = [start] + [ts for ts in times if start <= ts <= end] + [end]
+    for left, right in zip(anchors, anchors[1:]):
+        if right - left > pd.Timedelta(days=14):
+            return (
+                f"news calendar gap inside the scoped range ({left} → {right}); events are missing"
+            )
+    return None
+
+
 def select_v2(
     *,
     train: TradeStats,
@@ -167,6 +201,9 @@ def run_research_v2(
     m1 = scoped.frame
     bounds: SplitBounds = scoped.bounds
     news = load_news_calendar(news_path, data_start=m1.index[0], data_end=m1.index[-1])
+    gap_warning = scoped_news_coverage(news_path, data_start=m1.index[0], data_end=m1.index[-1])
+    if gap_warning:
+        news.coverage_warning = gap_warning
     train = m1.loc[m1.index < bounds.train_end]
     validation = m1.loc[(m1.index >= bounds.train_end) & (m1.index < bounds.validation_end)]
 

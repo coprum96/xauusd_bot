@@ -505,6 +505,7 @@ def test_scoped_loader_rejects_post_cutoff_and_full_export(tmp_path: Path):
     _bounds(bounds, first, train_end)
 
     stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    stamps.append(pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     good = tmp_path / "scoped.csv"
     _server_csv(good, stamps)
     loaded = load_scoped_m1(good, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
@@ -512,9 +513,10 @@ def test_scoped_loader_rejects_post_cutoff_and_full_export(tmp_path: Path):
     assert loaded.train_rows > 0 and loaded.validation_rows > 0
     assert loaded.frame.index[-1] < pd.Timestamp("2026-07-15 21:00", tz="UTC")
     # Winter conversion: server = UTC+2, round-trip matches.
-    raw = pd.DatetimeIndex([(ts + pd.Timedelta(hours=2)).tz_localize(None) for ts in stamps])
+    winter_stamps = stamps[:-1]
+    raw = pd.DatetimeIndex([(ts + pd.Timedelta(hours=2)).tz_localize(None) for ts in winter_stamps])
     converted = localize_mt5_server_index(raw, server_timezone="Etc/GMT-2", server_dst_rule="US")
-    assert list(converted) == stamps
+    assert list(converted) == winter_stamps
 
     late = tmp_path / "late.csv"
     _server_csv(late, stamps + [pd.Timestamp("2026-07-15 21:00", tz="UTC")], summer=True)
@@ -540,6 +542,7 @@ def test_summer_broker_conversion(tmp_path: Path):
     train_end = pd.Timestamp("2026-07-06 10:20", tz="UTC")
     _bounds(bounds, first, train_end)
     stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    stamps.append(pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     path = tmp_path / "scoped_summer.csv"
     _server_csv(path, stamps, summer=True)
     loaded = load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
@@ -570,6 +573,7 @@ def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
     train_end = pd.Timestamp("2026-01-13 00:00", tz="UTC")
     _bounds(bounds, first, train_end)
     stamps = list(pd.date_range(first, pd.Timestamp("2026-01-14 00:00", tz="UTC"), freq="min", inclusive="left", tz="UTC"))
+    stamps.append(pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     csv_path = tmp_path / "scoped_cli.csv"
     _server_csv(csv_path, stamps)
     news.write_text(
@@ -609,3 +613,192 @@ def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
     assert all(row["ranked"] is False for row in logged)
     # Original variants log is not the v2 namespace.
     assert state.resolve() != repo_paths.variants_log.resolve()
+
+
+def _london_late_rows(fill_at: str) -> pd.DataFrame:
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    if fill_at == "10:00":
+        sweep = day0 + pd.Timedelta(hours=9, minutes=55)
+        rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1990.40)
+        confirm_close = sweep + pd.Timedelta(minutes=5)
+    else:
+        sweep = day0 + pd.Timedelta(hours=9, minutes=55)
+        rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1989.90)
+        rows = _set_m5(rows, sweep + pd.Timedelta(minutes=5), 1990.1, 1990.5, 1989.85, 1990.40)
+        confirm_close = sweep + pd.Timedelta(minutes=10)
+    rows = _paint(rows, confirm_close, day0 + pd.Timedelta(hours=11), 1990.50, 1990.70, 1990.20, 1990.50)
+    return _frame(rows)
+
+
+def test_london_entry_at_1000_and_1005_rejected(repo_paths):
+    spec = load_instrument_spec()
+    for label, expected_fill in (("10:00", "2026-01-12 10:00"), ("10:05", "2026-01-12 10:05")):
+        frame = _london_late_rows(label)
+        built = generate_setups(complete_closed_m5(frame), PRIMARY_PRESETS[0])
+        if built.setups:
+            assert built.setups[0].confirm_close == pd.Timestamp(expected_fill, tz="UTC")
+            assert built.setups[0].cutoff_utc == pd.Timestamp("2026-01-12 10:00", tz="UTC")
+            assert built.setups[0].flatten_utc == pd.Timestamp("2026-01-12 11:00", tz="UTC")
+        result = run_v2_backtest(
+            frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[0], spec=spec, news=_empty_news()
+        )
+        assert not result.trades
+        assert any(s.reason == "entry_cutoff" for s in result.skips) or not any(
+            t.entry_time == pd.Timestamp(expected_fill, tz="UTC") for t in result.trades
+        )
+        assert all(t.entry_time < pd.Timestamp("2026-01-12 10:00", tz="UTC") for t in result.trades)
+
+
+def test_london_continues_after_expired_sweep_until_first_reclaim():
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    first = day0 + pd.Timedelta(hours=8)
+    rows = _set_m5(rows, first, 1990.2, 1990.4, 1989.70, 1989.90)
+    rows = _set_m5(rows, first + pd.Timedelta(minutes=5), 1989.90, 1989.95, 1989.60, 1989.80)
+    later = day0 + pd.Timedelta(hours=8, minutes=20)
+    rows = _set_m5(rows, later, 1990.2, 1990.4, 1989.20, 1990.40)
+    built = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert built.setups, built.skips
+    assert built.setups[0].signal_time == later
+    assert built.setups[0].direction == "long"
+    assert len([s for s in built.setups if s.local_date == "2026-01-12"]) == 1
+
+
+def test_london_two_sided_any_edge_excursion_skips_day():
+    rows = _london_history()
+    day0 = pd.Timestamp("2026-01-12", tz="UTC")
+    sweep = day0 + pd.Timedelta(hours=8)
+    # Long sweep by the declared amount, then the next bar exceeds the high by a small amount.
+    rows = _set_m5(rows, sweep, 1990.2, 1990.4, 1989.70, 1989.90)
+    rows = _set_m5(rows, sweep + pd.Timedelta(minutes=5), 1990.1, 2010.05, 1989.85, 1990.40)
+    later = day0 + pd.Timedelta(hours=8, minutes=30)
+    rows = _set_m5(rows, later, 1990.2, 1990.4, 1989.70, 1990.40)
+    built = generate_setups(complete_closed_m5(_frame(rows)), PRIMARY_PRESETS[0])
+    assert not built.setups
+    assert any(reason == "two_sided_sweep" for _, _, reason in built.skips)
+
+
+def test_timestamp_preflight_rejects_cutoff_before_ohlc_parse(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    train_end = pd.Timestamp("2026-01-12 10:20", tz="UTC")
+    _bounds(bounds, first, train_end)
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "late_bad_ohlc.csv"
+    _server_csv(path, stamps)
+    late_server = pd.Timestamp("2026-07-15 21:00", tz="UTC") + pd.Timedelta(hours=3)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(f"{late_server.tz_localize(None).strftime('%Y-%m-%d %H:%M:%S')},not-a-price,x,y,z,10,20\n")
+    with pytest.raises(ScopedInputError, match="at or after validation_end"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_loader_rejects_missing_spread(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    path = tmp_path / "no_spread.csv"
+    path.write_text(
+        "datetime,open,high,low,close,tick_volume\n"
+        "2026-01-12 12:17:00,2000,2000.4,1999.6,2000,10\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ScopedInputError, match="spread"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_loader_rejects_truncated_validation(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "truncated.csv"
+    _server_csv(path, stamps)
+    with pytest.raises(ScopedInputError, match="truncated"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_loader_timezone_uses_independent_known_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from xauusd_research.research_v2 import loader as loader_mod
+
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "winter_known.csv"
+    _server_csv(path, stamps)
+
+    real = loader_mod.localize_mt5_server_index
+
+    def shifted(index, *, server_timezone, server_dst_rule="none"):
+        return real(index, server_timezone=server_timezone, server_dst_rule=server_dst_rule) + pd.Timedelta(hours=1)
+
+    monkeypatch.setattr(loader_mod, "localize_mt5_server_index", shifted)
+    with pytest.raises(ScopedInputError, match="timezone"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+    winter = loader_mod.independent_server_to_utc(pd.Timestamp("2026-01-15 12:00:00"), dst_rule="US")
+    summer = loader_mod.independent_server_to_utc(pd.Timestamp("2026-07-06 13:00:00"), dst_rule="US")
+    assert winter == pd.Timestamp("2026-01-15 10:00:00", tz="UTC")
+    assert summer == pd.Timestamp("2026-07-06 10:00:00", tz="UTC")
+
+
+def test_news_blackout_uses_confirmation_close_not_m5_open(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    setup = generate_setups(complete_closed_m5(frame), PRIMARY_PRESETS[0]).setups[0]
+    # Event whose +15 minute edge lands on the M5 open label, not on confirmation close or fill.
+    event_time = setup.signal_time - pd.Timedelta(minutes=15)
+    news = NewsCalendar(events=[NewsEvent(event_time, "USD", "high", "NFP")], coverage_warning=None)
+    assert news.blackout(setup.signal_time)
+    assert not news.blackout(setup.confirm_close)
+    result = run_v2_backtest(frame, PRIMARY_PRESETS[0], scenario=COST_SCENARIOS[0], spec=spec, news=news)
+    assert result.trades, result.skips
+    assert not any(s.reason == "news_blackout" for s in result.skips)
+
+
+def test_train_position_does_not_exit_across_split(repo_paths):
+    spec = load_instrument_spec()
+    frame = _long_sweep_rows()
+    train_end = pd.Timestamp("2026-01-12 09:00", tz="UTC")
+    result = run_v2_backtest(
+        frame,
+        PRIMARY_PRESETS[0],
+        scenario=COST_SCENARIOS[0],
+        spec=spec,
+        news=_empty_news(),
+        train_end=train_end,
+        validation_end=pd.Timestamp("2026-07-15 21:00", tz="UTC"),
+    )
+    assert result.trades, result.skips
+    trade = result.trades[0]
+    assert trade.entry_time < train_end
+    assert trade.exit_time < train_end
+
+
+def test_news_coverage_warns_on_internal_gap(tmp_path: Path):
+    from xauusd_research.research_v2.evaluate import scoped_news_coverage
+
+    path = tmp_path / "news_gap.csv"
+    path.write_text(
+        "event_time_utc,currency,impact,event_name\n"
+        "2026-01-01T12:00:00Z,USD,high,NFP\n"
+        "2026-02-01T12:00:00Z,USD,high,CPI\n",
+        encoding="utf-8",
+    )
+    warning = scoped_news_coverage(
+        path,
+        data_start=pd.Timestamp("2026-01-01 00:00", tz="UTC"),
+        data_end=pd.Timestamp("2026-02-01 18:00", tz="UTC"),
+    )
+    assert warning
+    assert "gap" in warning.lower() or "missing" in warning.lower()

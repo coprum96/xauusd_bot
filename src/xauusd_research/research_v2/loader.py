@@ -40,6 +40,70 @@ def file_checksum(path: Path) -> str:
     return digest.hexdigest()
 
 
+WINTER_KNOWN_SERVER = pd.Timestamp("2026-01-15 12:00:00")
+WINTER_KNOWN_UTC = pd.Timestamp("2026-01-15 10:00:00", tz="UTC")
+SUMMER_KNOWN_SERVER = pd.Timestamp("2026-07-06 13:00:00")
+SUMMER_KNOWN_UTC = pd.Timestamp("2026-07-06 10:00:00", tz="UTC")
+
+
+def independent_server_to_utc(ts: pd.Timestamp, *, dst_rule: str, server_timezone: str = "Etc/GMT-2") -> pd.Timestamp:
+    """Convert a naive broker wall time with an independent offset rule."""
+    stamp = pd.Timestamp(ts)
+    if stamp.tzinfo is not None:
+        return stamp.tz_convert("UTC")
+    rule = (dst_rule or "none").strip().upper()
+    if rule == "US":
+        noon = pd.Timestamp(year=stamp.year, month=stamp.month, day=stamp.day, hour=12, tz="America/New_York")
+        offset = 3 if bool(noon.dst()) else 2
+        return (stamp - pd.Timedelta(hours=offset)).tz_localize("UTC")
+    if rule in {"", "NONE", "FIXED", "N/A"}:
+        return (stamp - pd.Timedelta(hours=2)).tz_localize("UTC")
+    from xauusd_research.timeutils import get_zoneinfo
+
+    localized = stamp.tz_localize(get_zoneinfo(server_timezone))
+    return localized.tz_convert("UTC")
+
+
+def _timestamp_series(path: Path, sep: str) -> pd.Series:
+    header = pd.read_csv(path, sep=sep, nrows=0)
+    columns = [str(c) for c in header.columns]
+    lowered = {c.strip().lower(): c for c in columns}
+    if "datetime" in lowered:
+        frame = pd.read_csv(path, sep=sep, usecols=[lowered["datetime"]])
+        return frame[lowered["datetime"]]
+    if "time" in lowered and "date" not in lowered:
+        frame = pd.read_csv(path, sep=sep, usecols=[lowered["time"]])
+        return frame[lowered["time"]]
+    if "date" in lowered and "time" in lowered:
+        frame = pd.read_csv(path, sep=sep, usecols=[lowered["date"], lowered["time"]])
+        return frame[lowered["date"]].astype(str) + " " + frame[lowered["time"]].astype(str)
+    raise ValueError("CSV must have DATE+TIME or datetime column")
+
+
+def _convert_timestamps(values: pd.Series, spec) -> pd.DatetimeIndex:
+    dt = pd.to_datetime(values, errors="raise")
+    if getattr(dt.dt, "tz", None) is not None:
+        return pd.DatetimeIndex(dt).tz_convert("UTC")
+    converted = [
+        independent_server_to_utc(
+            pd.Timestamp(value),
+            dst_rule=spec.server_dst_rule,
+            server_timezone=spec.server_timezone,
+        )
+        for value in dt
+    ]
+    return pd.DatetimeIndex(converted)
+
+
+def _reject_post_cutoff(index: pd.DatetimeIndex, cutoff: pd.Timestamp) -> None:
+    late = index[index >= cutoff]
+    if len(late):
+        raise ScopedInputError(
+            f"scoped input contains {len(late)} row(s) at or after validation_end {cutoff}; "
+            f"first offending timestamp {late[0]}"
+        )
+
+
 def _segment_clean(frame: pd.DataFrame, name: str) -> None:
     if frame.empty:
         raise ScopedInputError(f"{name} segment is empty")
@@ -75,16 +139,28 @@ def load_scoped_m1(
         )
 
     spec = load_instrument_spec(spec_path)
+    cutoff = pd.Timestamp(bounds.validation_end).tz_convert("UTC")
     with path.open(encoding="utf-8", errors="replace") as fh:
         head = fh.read(4096)
     sep = "\t" if head.count("\t") > head.count(",") else ","
+
+    # Timestamp-only preflight. Do not parse OHLC or spread until the cutoff check passes.
+    stamp_values = _timestamp_series(path, sep)
+    preflight_index = _convert_timestamps(stamp_values, spec)
+    _reject_post_cutoff(preflight_index, cutoff)
+
+    header = pd.read_csv(path, sep=sep, nrows=0)
+    header_names = {str(c).strip().lower() for c in header.columns}
+    if "spread" not in header_names:
+        raise ScopedInputError("CSV missing required column 'spread'")
+
     raw = pd.read_csv(path, sep=sep)
     raw = _normalize_columns(raw)
     if "datetime" not in raw.columns:
         raise ValueError("CSV must have DATE+TIME or datetime column")
     for col in ("open", "high", "low", "close", "spread"):
         if col not in raw.columns:
-            raise ValueError(f"CSV missing required column {col!r}")
+            raise ScopedInputError(f"CSV missing required column {col!r}")
     if "tick_volume" not in raw.columns:
         raw["tick_volume"] = 0.0
 
@@ -95,19 +171,27 @@ def load_scoped_m1(
 
     if getattr(dt.dt, "tz", None) is not None:
         index = pd.DatetimeIndex(dt).tz_convert("UTC")
-        converted = index
+        independent = index
     else:
         index = localize_mt5_server_index(
             pd.DatetimeIndex(dt),
             server_timezone=spec.server_timezone,
             server_dst_rule=spec.server_dst_rule,
         )
-        converted = localize_mt5_server_index(
-            pd.DatetimeIndex(dt),
-            server_timezone=spec.server_timezone,
-            server_dst_rule=spec.server_dst_rule,
-        )
-    if not index.equals(converted):
+        independent = _convert_timestamps(dt, spec)
+        for naive, utc in zip(pd.DatetimeIndex(dt), independent):
+            naive_ts = pd.Timestamp(naive)
+            if naive_ts == WINTER_KNOWN_SERVER and utc != WINTER_KNOWN_UTC:
+                raise ScopedInputError("broker-timezone conversion mismatch on winter fixture")
+            if naive_ts == SUMMER_KNOWN_SERVER and utc != SUMMER_KNOWN_UTC:
+                raise ScopedInputError("broker-timezone conversion mismatch on summer fixture")
+        if independent_server_to_utc(WINTER_KNOWN_SERVER, dst_rule="US") != WINTER_KNOWN_UTC:
+            raise ScopedInputError("broker-timezone conversion mismatch on winter fixture")
+        if independent_server_to_utc(SUMMER_KNOWN_SERVER, dst_rule="US") != SUMMER_KNOWN_UTC:
+            raise ScopedInputError("broker-timezone conversion mismatch on summer fixture")
+    if len(index) != len(independent) or any(
+        pd.Timestamp(a).tz_convert("UTC") != pd.Timestamp(b).tz_convert("UTC") for a, b in zip(index, independent)
+    ):
         raise ScopedInputError("broker-timezone conversion mismatch")
     if str(index.tz) not in ("UTC", "UTC+00:00") and getattr(index.tz, "key", None) != "UTC":
         raise ScopedInputError("broker-timezone conversion did not produce UTC")
@@ -130,13 +214,7 @@ def load_scoped_m1(
     if frame.empty:
         raise ScopedInputError("scoped input is empty")
 
-    cutoff = pd.Timestamp(bounds.validation_end).tz_convert("UTC")
-    late = frame.index[frame.index >= cutoff]
-    if len(late):
-        raise ScopedInputError(
-            f"scoped input contains {len(late)} row(s) at or after validation_end {cutoff}; "
-            f"first offending timestamp {late[0]}"
-        )
+    _reject_post_cutoff(frame.index, cutoff)
 
     expected_first = pd.Timestamp(bounds.first).tz_convert("UTC")
     first_bar = pd.Timestamp(frame.index[0]).tz_convert("UTC")
@@ -153,6 +231,15 @@ def load_scoped_m1(
     validation = frame.loc[(frame.index >= bounds.train_end) & (frame.index < bounds.validation_end)]
     _segment_clean(train, "train")
     _segment_clean(validation, "validation")
+    last_bar = pd.Timestamp(frame.index[-1]).tz_convert("UTC")
+    expected_last = cutoff - pd.Timedelta(minutes=1)
+    # Validation is truncated when the scoped file stops before the frozen validation span.
+    if last_bar < expected_last - pd.Timedelta(days=3) or last_bar < pd.Timestamp(bounds.train_end).tz_convert("UTC"):
+        raise ScopedInputError(
+            f"truncated validation: last bar {last_bar} does not reach the expected span before {cutoff}"
+        )
+    if last_bar >= cutoff or first_bar < expected_first:
+        raise ScopedInputError("scoped span is outside the frozen bounds")
 
     return ScopedLoad(
         frame=frame,
