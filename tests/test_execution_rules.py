@@ -80,6 +80,35 @@ def test_short_sl_checked_against_ask(repo_paths):
     assert trade.exit_price >= 2005.0
 
 
+def test_stressed_short_exit_applies_spread_once(repo_paths):
+    """2x spread: ask uses spread once, and the short exit fill adds that same spread once."""
+    spec = load_instrument_spec()
+    news = NewsCalendar([])
+    t0 = pd.Timestamp("2024-01-02 10:00", tz="UTC")
+    t1 = pd.Timestamp("2024-01-02 10:01", tz="UTC")
+    m1 = pd.concat(
+        [
+            _bar(t0, 2000, 2000.1, 1999.9, 2000.0, spread=1.0),
+            _bar(t1, 2000, 2004, 1998, 2001, spread=1.0),
+        ]
+    )
+    typical = expanding_typical_spread(m1)
+    sig = Signal("london", "short", t0, 2000, 2005, 1990, 5.0)
+    trade = _simulate_exit(
+        m1,
+        _pos(sig, t0, 2000.0, 2005.0, 1990.0, t1 + pd.Timedelta(hours=1)),
+        typical_series=typical,
+        spec=spec,
+        scenario=COST_SCENARIOS[1],
+        news=news,
+    )
+    # spread_mult=2, path spread=2.0, exit bid = SL - path spread = 2003.0
+    # typical at the exit is the prior bar spread 1.0; stop slippage = 2.0
+    # fill = 2003.0 + (1.0 * 2) + 2.0 = 2007.0
+    assert trade.exit_reason == "SL"
+    assert trade.exit_price == 2007.0
+
+
 def test_session_end_exits_at_open_before_path(repo_paths):
     spec = load_instrument_spec()
     news = NewsCalendar([])

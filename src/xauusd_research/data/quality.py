@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from xauusd_research.config import Paths, ResearchDefaults
-from xauusd_research.timeutils import get_zoneinfo, timeframe_delta
+from xauusd_research.timeutils import timeframe_delta, utc_to_mt5_server_wall
 
 
 def _atr_proxy(frame: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -24,7 +24,12 @@ def _atr_proxy(frame: pd.DataFrame, period: int = 14) -> pd.Series:
     return tr.rolling(period, min_periods=period).mean()
 
 
-def analyze_quality(m1: pd.DataFrame, *, server_timezone: str) -> dict:
+def analyze_quality(
+    m1: pd.DataFrame,
+    *,
+    server_timezone: str,
+    server_dst_rule: str | None = None,
+) -> dict:
     defaults = ResearchDefaults()
     warnings: list[str] = []
     n = len(m1)
@@ -33,7 +38,10 @@ def analyze_quality(m1: pd.DataFrame, *, server_timezone: str) -> dict:
 
     diffs = m1.index.to_series().diff().dropna()
     expected = timeframe_delta("M1")
-    server_tz = get_zoneinfo(server_timezone)
+    if server_dst_rule is None:
+        from xauusd_research.config import load_instrument_spec
+
+        server_dst_rule = load_instrument_spec().server_dst_rule
 
     # Classify gaps
     gaps = diffs[diffs > expected]
@@ -44,8 +52,12 @@ def analyze_quality(m1: pd.DataFrame, *, server_timezone: str) -> dict:
     for ts, delta in gaps.items():
         prev = ts - delta
         # weekend: Friday night → Sunday night (server time)
-        prev_s = prev.tz_convert(server_tz)
-        ts_s = ts.tz_convert(server_tz)
+        prev_s = utc_to_mt5_server_wall(
+            prev, server_timezone=server_timezone, server_dst_rule=server_dst_rule
+        )
+        ts_s = utc_to_mt5_server_wall(
+            ts, server_timezone=server_timezone, server_dst_rule=server_dst_rule
+        )
         if prev_s.weekday() == 4 and ts_s.weekday() == 6:
             weekend_gaps += 1
             continue
@@ -128,7 +140,13 @@ def write_data_quality_report(
     paths = Paths()
     path = path or (paths.reports_dir / "data_quality.md")
     path.parent.mkdir(parents=True, exist_ok=True)
-    report = analyze_quality(m1, server_timezone=server_timezone)
+    from xauusd_research.config import load_instrument_spec
+
+    report = analyze_quality(
+        m1,
+        server_timezone=server_timezone,
+        server_dst_rule=load_instrument_spec().server_dst_rule,
+    )
     lines = [
         "# XAUUSD M1 data quality",
         "",

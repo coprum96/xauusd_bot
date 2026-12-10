@@ -108,8 +108,17 @@ def export_m1(
 
         frame = pd.DataFrame(rates)
         frame["datetime"] = pd.to_datetime(frame["time"], unit="s", utc=True)
+        from xauusd_research.timeutils import utc_index_to_mt5_server_naive
+
         server_tz = spec.server_timezone
-        local = frame["datetime"].dt.tz_convert(server_tz)
+        local = pd.Series(
+            utc_index_to_mt5_server_naive(
+                pd.DatetimeIndex(frame["datetime"]),
+                server_timezone=server_tz,
+                server_dst_rule=spec.server_dst_rule,
+            ),
+            index=frame.index,
+        )
         out = pd.DataFrame(
             {
                 "DATE": local.dt.strftime("%Y.%m.%d"),
