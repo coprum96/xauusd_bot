@@ -50,6 +50,26 @@ class OutOfScopeError(ValueError):
     """Raised when a frame contains rows outside train+validation."""
 
 
+class AmbiguousTimestampError(ValueError):
+    """Raised when timestamps are duplicated or otherwise ambiguous."""
+
+
+def _reject_duplicate_timestamps(index: pd.Index, message: str = "ambiguous duplicate timestamps") -> None:
+    if index.has_duplicates:
+        raise AmbiguousTimestampError(message)
+
+
+def _reject_mixed_offsets(values: pd.Series) -> None:
+    offsets = set()
+    for value in values:
+        stamp = pd.Timestamp(value)
+        if stamp.tzinfo is None:
+            continue
+        offsets.add(stamp.utcoffset())
+    if len(offsets) > 1:
+        raise AmbiguousTimestampError("ambiguous mixed timestamp offsets")
+
+
 class ProvenanceError(RuntimeError):
     """Raised when the original run cannot be verified."""
 
@@ -99,6 +119,7 @@ def reject_out_of_scope(frame: pd.DataFrame, bounds: SplitBounds) -> None:
     index = frame.index
     if index.tz is None:
         raise OutOfScopeError("scoped input must be timezone-aware UTC before the scope check")
+    _reject_duplicate_timestamps(index)
     if bool((index >= bounds.validation_end).any()):
         raise OutOfScopeError("scoped input contains rows at or after validation_end")
     if bool((index < bounds.first).any()):
@@ -124,6 +145,7 @@ def convert_scoped_frame(frame: pd.DataFrame, spec_path: Path | None = None) -> 
             out = frame.copy()
             if str(out.index.tz) not in ("UTC", "UTC+00:00"):
                 out.index = out.index.tz_convert("UTC")
+            _reject_duplicate_timestamps(out.index)
             validate_candles(out)
             return out.sort_index()
 
@@ -136,7 +158,17 @@ def convert_scoped_frame(frame: pd.DataFrame, spec_path: Path | None = None) -> 
     else:
         raise ValueError("scoped input needs UTC time or DATE and TIME columns")
 
-    dt = pd.to_datetime(raw_time, errors="raise")
+    if "datetime" in frame.columns:
+        _reject_mixed_offsets(raw_time)
+    if raw_server_time:
+        source_stamps = frame["date"].astype(str) + " " + frame["time"].astype(str)
+        _reject_duplicate_timestamps(pd.Index(source_stamps))
+    try:
+        dt = pd.to_datetime(raw_time, errors="raise", utc=False)
+    except (ValueError, TypeError) as exc:
+        if "Mixed timezones" in str(exc):
+            raise AmbiguousTimestampError("ambiguous mixed timestamp offsets") from exc
+        raise
     if getattr(dt.dt, "tz", None) is not None:
         index = pd.DatetimeIndex(dt).tz_convert("UTC")
     elif raw_server_time:
@@ -174,7 +206,8 @@ def convert_scoped_frame(frame: pd.DataFrame, spec_path: Path | None = None) -> 
         index=index,
     )
     out.index.name = "time"
-    out = out[~out.index.duplicated(keep="last")].sort_index()
+    _reject_duplicate_timestamps(out.index, "ambiguous timestamps collide after UTC conversion")
+    out = out.sort_index()
     validate_candles(out)
     return out
 

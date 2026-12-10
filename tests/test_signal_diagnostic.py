@@ -9,7 +9,9 @@ from xauusd_research.engine.backtest import generate_signals
 from xauusd_research.models import empty_candles
 from xauusd_research.research.splits import SplitBounds
 from xauusd_research.signal_diagnostic import (
+    AmbiguousTimestampError,
     OutOfScopeError,
+    convert_scoped_frame,
     diagnose_presets,
     diagnose_segment,
     format_markdown,
@@ -111,8 +113,14 @@ def test_split_boundaries_assign_cutoff_bar_to_validation():
     assert train.index.max() < train_end
     assert validation.index.min() == train_end
     assert train_end not in train.index
+    assert frame.index[len(frame) // 2 - 1] in train.index
     assert validation.index.max() < validation_end
+    assert validation.index.max() == frame.index[-1]
     assert len(train) + len(validation) == len(frame)
+    assert list(train.index) == list(frame.index[frame.index < train_end])
+    assert list(validation.index) == list(
+        frame.index[(frame.index >= train_end) & (frame.index < validation_end)]
+    )
 
 
 def test_out_of_scope_rows_are_rejected():
@@ -125,6 +133,20 @@ def test_out_of_scope_rows_are_rejected():
     )
     with pytest.raises(OutOfScopeError, match="validation_end"):
         split_train_validation(frame, bounds)
+
+    exact = frame.iloc[:20].copy()
+    exact_bounds = SplitBounds(
+        train_end=frame.index[10],
+        validation_end=frame.index[19],
+        first=frame.index[0],
+        last=frame.index[18],
+    )
+    kept = exact.loc[exact.index < exact_bounds.validation_end]
+    train, validation = split_train_validation(kept, exact_bounds)
+    assert validation.index.max() < exact_bounds.validation_end
+    assert exact_bounds.validation_end not in validation.index
+    with pytest.raises(OutOfScopeError, match="validation_end"):
+        split_train_validation(exact, exact_bounds)
 
     early = frame.copy()
     early_bounds = SplitBounds(
@@ -171,6 +193,112 @@ def test_naive_utc_datetime_is_rejected():
     )
     with pytest.raises(ValueError, match="explicit offset"):
         convert_scoped_frame(frame)
+
+
+def test_duplicate_timestamps_are_rejected():
+    frame = _frame(days=2)
+    frame = pd.concat([frame, frame.iloc[[0]]]).sort_index()
+    bounds = _bounds(frame.index.unique())
+    with pytest.raises(AmbiguousTimestampError, match="duplicate"):
+        split_train_validation(frame, bounds)
+
+    raw = pd.DataFrame(
+        {
+            "date": ["2024.01.02", "2024.01.02"],
+            "time": ["10:00:00", "10:00:00"],
+            "open": [2000.0, 2001.0],
+            "high": [2001.0, 2002.0],
+            "low": [1999.0, 2000.0],
+            "close": [2000.5, 2001.5],
+            "tickvol": [10, 11],
+            "spread": [12, 12],
+        }
+    )
+    with pytest.raises(AmbiguousTimestampError, match="duplicate"):
+        convert_scoped_frame(raw)
+
+
+def test_mixed_timestamp_offsets_are_rejected():
+    frame = pd.DataFrame(
+        {
+            "datetime": ["2024-01-02T00:00:00+00:00", "2024-01-02T01:00:00+02:00"],
+            "open": [2000.0, 2000.0],
+            "high": [2001.0, 2001.0],
+            "low": [1999.0, 1999.0],
+            "close": [2000.5, 2000.5],
+            "tick_volume": [10.0, 10.0],
+            "spread": [0.12, 0.12],
+        }
+    )
+    with pytest.raises(AmbiguousTimestampError, match="mixed"):
+        convert_scoped_frame(frame)
+
+
+def test_unique_server_times_that_collide_after_conversion_are_rejected():
+    raw = pd.DataFrame(
+        {
+            "date": ["2024.03.09", "2024.03.10"],
+            "time": ["23:30:00", "00:30:00"],
+            "open": [2000.0, 2001.0],
+            "high": [2001.0, 2002.0],
+            "low": [1999.0, 2000.0],
+            "close": [2000.5, 2001.5],
+            "tickvol": [10, 11],
+            "spread": [12, 12],
+        }
+    )
+    with pytest.raises(AmbiguousTimestampError, match="collide"):
+        convert_scoped_frame(raw)
+
+
+def test_cli_reports_not_run_for_incomplete_provenance(tmp_path, capsys):
+    scoped = tmp_path / "scoped.csv"
+    scoped.write_text("datetime,open,high,low,close,tick_volume,spread\n", encoding="utf-8")
+    provenance = tmp_path / "provenance.json"
+    provenance.write_text("{}", encoding="utf-8")
+    code = main(["--scoped-input", str(scoped), "--provenance", str(provenance)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "NOT RUN" in captured.out
+    assert "identity is missing" in captured.out
+
+    provenance.write_text("{", encoding="utf-8")
+    code = main(["--scoped-input", str(scoped), "--provenance", str(provenance)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "NOT RUN" in captured.out
+    assert "could not be read" in captured.out
+
+
+def test_cli_reports_not_run_without_provenance(tmp_path, capsys):
+    scoped = tmp_path / "scoped.csv"
+    scoped.write_text("datetime,open,high,low,close,tick_volume,spread\n", encoding="utf-8")
+    code = main(["--scoped-input", str(scoped)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "NOT RUN" in captured.out
+    assert "provenance" in captured.out
+
+
+def test_named_presets_agree_with_production_generator():
+    from pathlib import Path
+
+    from xauusd_research.strategies.base import load_presets
+
+    presets = load_presets(Path(__file__).resolve().parents[1] / "config" / "presets")
+    frame = _frame(days=10, seed=11)
+    results = diagnose_presets(frame, _bounds(frame.index), presets)
+    names = {(row.preset, row.split) for row in results}
+    assert names == {
+        ("rb_london_1_5r", "train"),
+        ("rb_london_1_5r", "validation"),
+        ("mom_ny_0_9atr", "train"),
+        ("mom_ny_0_9atr", "validation"),
+    }
+    for row in results:
+        assert row.mismatch is False
+        assert row.diagnostic_signals == row.production_signals
+        assert row.production_signals > 0
 
 
 def test_provenance_reports_missing_identity(tmp_path):
