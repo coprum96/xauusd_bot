@@ -9,16 +9,17 @@ from pathlib import Path
 import pandas as pd
 
 from xauusd_research.config import load_instrument_spec
-from xauusd_research.data.loader import SyntheticDataError, _normalize_columns, synthetic_marker_path
+from xauusd_research.data.loader import SyntheticDataError, synthetic_marker_path
 from xauusd_research.models import validate_candles
 from xauusd_research.research.splits import SplitBounds, SplitBoundsError, load_frozen_split_bounds
 from xauusd_research.research_v2.session_schedule import (
     SessionGapError,
     SessionSchedule,
     default_session_schedule,
+    inspect_internal_gaps,
     reject_internal_gaps,
 )
-from xauusd_research.timeutils import localize_mt5_server_index
+from xauusd_research.timeutils import localize_mt5_server_index, utc_to_mt5_server_wall
 
 REQUIRED_VALIDATION_END = pd.Timestamp("2026-07-15T21:00:00Z")
 FULL_EXPORT_NAME = "XAUUSD_M1.csv"
@@ -70,20 +71,90 @@ def independent_server_to_utc(ts: pd.Timestamp, *, dst_rule: str, server_timezon
     return localized.tz_convert("UTC")
 
 
+def _canonical_header(name: str) -> str:
+    text = str(name).strip().lstrip("\ufeff")
+    if text.startswith("<") and text.endswith(">"):
+        text = text[1:-1].strip()
+    return text.strip().lower()
+
+
+def _raw_headers(path: Path, sep: str) -> list[str]:
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        line = fh.readline()
+    return [part.strip() for part in line.rstrip("\r\n").split(sep)]
+
+
+def _reject_duplicate_canonical(columns: list[str]) -> None:
+    seen: dict[str, str] = {}
+    for column in columns:
+        name = _canonical_header(column)
+        if name in seen:
+            raise ScopedInputError(f"duplicate canonical column name {name!r}")
+        seen[name] = column
+
+
 def _timestamp_series(path: Path, sep: str) -> pd.Series:
-    header = pd.read_csv(path, sep=sep, nrows=0)
-    columns = [str(c) for c in header.columns]
-    lowered = {c.strip().lower(): c for c in columns}
-    if "datetime" in lowered:
-        frame = pd.read_csv(path, sep=sep, usecols=[lowered["datetime"]])
-        return frame[lowered["datetime"]]
-    if "time" in lowered and "date" not in lowered:
-        frame = pd.read_csv(path, sep=sep, usecols=[lowered["time"]])
-        return frame[lowered["time"]]
-    if "date" in lowered and "time" in lowered:
-        frame = pd.read_csv(path, sep=sep, usecols=[lowered["date"], lowered["time"]])
-        return frame[lowered["date"]].astype(str) + " " + frame[lowered["time"]].astype(str)
+    columns = _raw_headers(path, sep)
+    by_canonical: dict[str, str] = {}
+    for column in columns:
+        by_canonical.setdefault(_canonical_header(column), column)
+    if "datetime" in by_canonical:
+        frame = pd.read_csv(path, sep=sep, usecols=[by_canonical["datetime"]])
+        return frame[by_canonical["datetime"]]
+    if "time" in by_canonical and "date" not in by_canonical:
+        frame = pd.read_csv(path, sep=sep, usecols=[by_canonical["time"]])
+        return frame[by_canonical["time"]]
+    if "date" in by_canonical and "time" in by_canonical:
+        frame = pd.read_csv(path, sep=sep, usecols=[by_canonical["date"], by_canonical["time"]])
+        return frame[by_canonical["date"]].astype(str) + " " + frame[by_canonical["time"]].astype(str)
     raise ValueError("CSV must have DATE+TIME or datetime column")
+
+
+def _normalize_v2_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    rename = {column: _canonical_header(column) for column in frame.columns}
+    frame = frame.rename(columns=rename)
+    if "tickvol" in frame.columns and "tick_volume" not in frame.columns:
+        frame = frame.rename(columns={"tickvol": "tick_volume"})
+    elif "tick_vol" in frame.columns and "tick_volume" not in frame.columns:
+        frame = frame.rename(columns={"tick_vol": "tick_volume"})
+    elif "volume" in frame.columns and "tick_volume" not in frame.columns:
+        frame = frame.rename(columns={"volume": "tick_volume"})
+    if "date" in frame.columns and "time" in frame.columns:
+        stamp = frame["date"].astype(str) + " " + frame["time"].astype(str)
+        frame = frame.drop(columns=["date", "time"])
+        frame.insert(0, "datetime", stamp)
+    elif "time" in frame.columns and "datetime" not in frame.columns:
+        frame = frame.rename(columns={"time": "datetime"})
+    return frame
+
+
+def _assert_schedule_identity(schedule: SessionSchedule, spec, *, default: bool) -> None:
+    if schedule.platform != "MT5":
+        raise ScopedInputError("schedule identity does not match the configured MT5 platform")
+    if schedule.broker != spec.server_name:
+        raise ScopedInputError("schedule identity does not match the configured server")
+    if schedule.symbol != spec.symbol or str(spec.symbol_suffix or "") != "":
+        raise ScopedInputError("schedule identity does not match the exact unsuffixed symbol")
+    if schedule.timezone_name != "UTC" and (
+        schedule.timezone_name != spec.server_timezone or schedule.dst_rule != spec.server_dst_rule
+    ):
+        raise ScopedInputError("schedule identity does not match the configured broker clock or DST")
+    if default and (
+        schedule.timezone_name != spec.server_timezone or schedule.dst_rule != spec.server_dst_rule
+    ):
+        raise ScopedInputError("schedule identity does not match the configured broker clock or DST")
+    if default and (
+        spec.server_name != "Pepperstone-Demo"
+        or spec.symbol != "XAUUSD"
+        or str(spec.symbol_suffix or "") != ""
+    ):
+        raise ScopedInputError("schedule identity does not match Pepperstone-Demo MT5 XAUUSD")
+
+
+def _detect_separator(path: Path) -> str:
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        head = fh.read(4096)
+    return "\t" if head.count("\t") > head.count(",") else ","
 
 
 def _convert_timestamps(values: pd.Series, spec) -> pd.DatetimeIndex:
@@ -151,22 +222,21 @@ def load_scoped_m1(
 
     spec = load_instrument_spec(spec_path)
     cutoff = pd.Timestamp(bounds.validation_end).tz_convert("UTC")
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        head = fh.read(4096)
-    sep = "\t" if head.count("\t") > head.count(",") else ","
+    sep = _detect_separator(path)
 
     # Timestamp-only preflight. Do not parse OHLC or spread until the cutoff check passes.
     stamp_values = _timestamp_series(path, sep)
     preflight_index = _convert_timestamps(stamp_values, spec)
     _reject_post_cutoff(preflight_index, cutoff)
 
-    header = pd.read_csv(path, sep=sep, nrows=0)
-    header_names = {str(c).strip().lower() for c in header.columns}
+    headers = _raw_headers(path, sep)
+    _reject_duplicate_canonical(headers)
+    header_names = {_canonical_header(c) for c in headers}
     if "spread" not in header_names:
         raise ScopedInputError("CSV missing required column 'spread'")
 
     raw = pd.read_csv(path, sep=sep)
-    raw = _normalize_columns(raw)
+    raw = _normalize_v2_columns(raw)
     if "datetime" not in raw.columns:
         raise ValueError("CSV must have DATE+TIME or datetime column")
     for col in ("open", "high", "low", "close", "spread"):
@@ -252,19 +322,7 @@ def load_scoped_m1(
     if last_bar >= cutoff or first_bar < expected_first:
         raise ScopedInputError("scoped span is outside the frozen bounds")
     active_schedule = schedule if schedule is not None else default_session_schedule()
-    if schedule is None:
-        if active_schedule.timezone_name != spec.server_timezone:
-            raise ScopedInputError(
-                "session schedule timezone does not match the configured broker timezone"
-            )
-        if active_schedule.dst_rule != spec.server_dst_rule:
-            raise ScopedInputError(
-                "session schedule DST rule does not match the configured broker DST rule"
-            )
-        if active_schedule.symbol != spec.symbol:
-            raise ScopedInputError(
-                "session schedule symbol does not match the configured symbol"
-            )
+    _assert_schedule_identity(active_schedule, spec, default=schedule is None)
     try:
         allowed_gaps = reject_internal_gaps(frame.index, active_schedule)
     except SessionGapError as exc:
@@ -286,3 +344,76 @@ def load_scoped_m1(
         train_rows=len(train),
         validation_rows=len(validation),
     )
+
+
+def diagnose_scoped_gaps(
+    path: Path,
+    *,
+    bounds_path: Path,
+    spec_path: Path,
+    allow_synthetic: bool = False,
+    schedule: SessionSchedule | None = None,
+) -> list[dict[str, object]]:
+    """Read-only gap report for an explicitly pre-scoped M1 file. Does not build backtest input."""
+    path = Path(path)
+    if path.name == FULL_EXPORT_NAME:
+        raise ScopedInputError(
+            "research-v2 refuses the full export; pass an independently pre-scoped M1 file"
+        )
+    if not path.is_file():
+        raise FileNotFoundError(f"scoped M1 CSV not found: {path}")
+    if not allow_synthetic and synthetic_marker_path(path).is_file():
+        raise SyntheticDataError(
+            f"refusing synthetic/sample data for research: {synthetic_marker_path(path)}"
+        )
+
+    bounds = load_frozen_split_bounds(bounds_path)
+    if pd.Timestamp(bounds.validation_end).tz_convert("UTC") != REQUIRED_VALIDATION_END:
+        raise SplitBoundsError(
+            f"frozen validation_end is {bounds.validation_end}, expected {REQUIRED_VALIDATION_END}"
+        )
+    spec = load_instrument_spec(spec_path)
+    cutoff = pd.Timestamp(bounds.validation_end).tz_convert("UTC")
+    sep = _detect_separator(path)
+
+    # Timestamp-only scope preflight before any gap output.
+    stamp_values = _timestamp_series(path, sep)
+    preflight_index = _convert_timestamps(stamp_values, spec)
+    _reject_post_cutoff(preflight_index, cutoff)
+    _reject_duplicate_canonical(_raw_headers(path, sep))
+
+    index = pd.DatetimeIndex(preflight_index).sort_values()
+    active_schedule = schedule if schedule is not None else default_session_schedule()
+    _assert_schedule_identity(active_schedule, spec, default=schedule is None)
+
+    report: list[dict[str, object]] = []
+    for gap in inspect_internal_gaps(index, active_schedule):
+        start = pd.Timestamp(gap["start"]).tz_convert("UTC")
+        end = pd.Timestamp(gap["end"]).tz_convert("UTC")
+        start_server = utc_to_mt5_server_wall(
+            start, server_timezone=spec.server_timezone, server_dst_rule=spec.server_dst_rule
+        )
+        end_server = utc_to_mt5_server_wall(
+            end, server_timezone=spec.server_timezone, server_dst_rule=spec.server_dst_rule
+        )
+        first_uncovered = gap["first_uncovered"]
+        row = {
+            "utc_start": str(start),
+            "utc_end": str(end),
+            "server_start": str(start_server),
+            "server_end": str(end_server),
+            "missing_minutes": int(gap["missing_minutes"]),
+            "coverage": str(gap["coverage"]),
+            "first_uncovered": "" if first_uncovered is None else str(first_uncovered),
+            "covered_minutes": int(gap["covered_minutes"]),
+        }
+        report.append(row)
+        print(
+            f"gap utc {row['utc_start']} → {row['utc_end']} "
+            f"server {row['server_start']} → {row['server_end']} "
+            f"missing_minutes={row['missing_minutes']} coverage={row['coverage']} "
+            f"first_uncovered={row['first_uncovered'] or 'none'}"
+        )
+    if not report:
+        print("gaps: (none)")
+    return report

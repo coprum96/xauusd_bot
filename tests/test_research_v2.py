@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -592,7 +593,7 @@ def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
     spec = tmp_path / "spec.json"
     bounds = tmp_path / "bounds.json"
     news = tmp_path / "news.csv"
-    _write_spec(spec)
+    _write_pepperstone_spec(spec)
     # Build a scoped file spanning train and validation using server time.
     first = pd.Timestamp("2026-01-12 00:00", tz="UTC")
     train_end = pd.Timestamp("2026-01-13 00:00", tz="UTC")
@@ -889,7 +890,7 @@ def _continuous_fixture_schedule(exceptions=()):
     from xauusd_research.research_v2.session_schedule import DatedException, SessionSchedule
 
     return SessionSchedule(
-        broker="SyntheticBroker",
+        broker="TestServer-Demo",
         platform="MT5",
         symbol="XAUUSD",
         timezone_name="UTC",
@@ -906,7 +907,7 @@ def _broker_fixture_schedule(exceptions=()):
     from xauusd_research.research_v2.session_schedule import SessionSchedule
 
     return SessionSchedule(
-        broker="SyntheticBroker",
+        broker="TestServer-Demo",
         platform="MT5",
         symbol="XAUUSD",
         timezone_name="Etc/GMT-2",
@@ -1157,7 +1158,7 @@ def test_default_schedule_leaves_christmas_2024_exception_unset():
     from xauusd_research.research_v2.session_schedule import default_session_schedule
 
     schedule = default_session_schedule()
-    assert schedule.broker == "Pepperstone"
+    assert schedule.broker == "Pepperstone-Demo"
     assert schedule.platform == "MT5"
     assert schedule.symbol == "XAUUSD"
     assert schedule.exceptions == ()
@@ -1281,3 +1282,339 @@ def test_news_coverage_warns_on_internal_gap(tmp_path: Path):
     )
     assert warning
     assert "gap" in warning.lower() or "missing" in warning.lower()
+
+
+def _write_pepperstone_spec(path: Path, **overrides) -> None:
+    _write_spec(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["broker_name"] = "Pepperstone"
+    raw["server_name"] = "Pepperstone-Demo"
+    raw["symbol"] = "XAUUSD"
+    raw["symbol_suffix"] = ""
+    raw.update(overrides)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+
+def _utc_from_server(server: str, offset: int) -> pd.Timestamp:
+    return (pd.Timestamp(server) - pd.Timedelta(hours=offset)).tz_localize("UTC")
+
+
+def _mt5_native_csv(
+    path: Path,
+    stamps_utc: list[pd.Timestamp],
+    *,
+    spread: bool = True,
+    duplicate_open: bool = False,
+    late_bad_prices: bool = False,
+) -> None:
+    header = ["<DATE>", "<TIME>", "<OPEN>", "<HIGH>", "<LOW>", "<CLOSE>", "<TICKVOL>", "<VOL>"]
+    if spread:
+        header.append("<SPREAD>")
+    if duplicate_open:
+        header.append("OPEN")
+    lines = ["\t".join(header)]
+    for ts in stamps_utc:
+        offset = 3 if ts >= pd.Timestamp("2026-03-08", tz="UTC") else 2
+        if ts >= pd.Timestamp("2026-11-01", tz="UTC"):
+            offset = 2
+        server = (ts + pd.Timedelta(hours=offset)).tz_localize(None)
+        row = [
+            server.strftime("%Y.%m.%d"),
+            server.strftime("%H:%M:%S"),
+            "2000",
+            "2000.4",
+            "1999.6",
+            "2000",
+            "10",
+            "0",
+        ]
+        if spread:
+            row.append("20")
+        if duplicate_open:
+            row.append("2000")
+        lines.append("\t".join(row))
+    if late_bad_prices:
+        late_server = pd.Timestamp("2026-07-15 21:00", tz="UTC") + pd.Timedelta(hours=3)
+        bad = [
+            late_server.strftime("%Y.%m.%d"),
+            late_server.strftime("%H:%M:%S"),
+            "not-a-price",
+            "x",
+            "y",
+            "z",
+            "10",
+            "0",
+        ]
+        if spread:
+            bad.append("20")
+        lines.append("\t".join(bad))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_native_mt5_angle_bracket_headers_load(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    path = tmp_path / "native_scoped.csv"
+    _mt5_native_csv(path, stamps)
+    loaded = load_scoped_m1(
+        path,
+        bounds_path=bounds,
+        spec_path=spec,
+        allow_synthetic=True,
+        schedule=replace(_continuous_fixture_schedule(), broker="Pepperstone-Demo"),
+    )
+    assert loaded.first_bar == first
+    assert loaded.train_rows > 0 and loaded.validation_rows > 0
+
+
+def test_native_mt5_missing_spread_rejected(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    path = tmp_path / "native_no_spread.csv"
+    _mt5_native_csv(path, [first], spread=False)
+    with pytest.raises(ScopedInputError, match="spread"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_native_mt5_duplicate_canonical_names_rejected(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    path = tmp_path / "native_duplicate.csv"
+    _mt5_native_csv(path, [first], duplicate_open=True)
+    with pytest.raises(ScopedInputError, match="duplicate canonical"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_native_mt5_cutoff_fails_before_price_parse(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "native_late.csv"
+    _mt5_native_csv(path, stamps, late_bad_prices=True)
+    with pytest.raises(ScopedInputError, match="at or after validation_end"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_half_open_daily_and_friday_closes_pass_summer_and_winter():
+    from xauusd_research.research_v2.session_schedule import default_session_schedule, recurring_closed, reject_internal_gaps
+
+    schedule = default_session_schedule()
+    daily = [
+        ("2026-01-12 23:58:00", "2026-01-13 01:01:00", 2),
+        ("2026-07-06 23:58:00", "2026-07-07 01:01:00", 3),
+    ]
+    for last_open, next_open, offset in daily:
+        start = _utc_from_server(last_open, offset)
+        end = _utc_from_server(next_open, offset)
+        reject_internal_gaps(_index([start, end]), schedule)
+        assert not recurring_closed(start, schedule)
+        assert recurring_closed(start + pd.Timedelta(minutes=1), schedule)
+        assert not recurring_closed(end, schedule)
+
+    friday = [
+        ("2026-01-16 23:54:00", "2026-01-19 01:01:00", 2, 2),
+        ("2026-07-10 23:54:00", "2026-07-13 01:01:00", 3, 3),
+    ]
+    for last_open, next_open, start_offset, end_offset in friday:
+        start = _utc_from_server(last_open, start_offset)
+        end = _utc_from_server(next_open, end_offset)
+        reject_internal_gaps(_index([start, end]), schedule)
+        assert not recurring_closed(start, schedule)
+        assert recurring_closed(start + pd.Timedelta(minutes=1), schedule)
+
+
+def test_missing_last_open_minute_fails_summer_and_winter():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, default_session_schedule, reject_internal_gaps
+
+    schedule = default_session_schedule()
+    cases = [
+        ("2026-01-12 23:57:00", "2026-01-13 01:01:00", "2026-01-12 23:58:00", 2),
+        ("2026-07-06 23:57:00", "2026-07-07 01:01:00", "2026-07-06 23:58:00", 3),
+        ("2026-01-16 23:53:00", "2026-01-19 01:01:00", "2026-01-16 23:54:00", 2),
+        ("2026-07-10 23:53:00", "2026-07-13 01:01:00", "2026-07-10 23:54:00", 3),
+    ]
+    for prev, nxt, missing, offset in cases:
+        start = _utc_from_server(prev, offset)
+        end = _utc_from_server(nxt, offset)
+        uncovered = _utc_from_server(missing, offset)
+        with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+            reject_internal_gaps(_index([start, end]), schedule)
+        assert str(uncovered) in str(caught.value)
+        assert str(start) in str(caught.value)
+        assert str(end) in str(caught.value)
+
+
+def test_missing_next_scheduled_open_fails_summer_and_winter():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, default_session_schedule, reject_internal_gaps
+
+    schedule = default_session_schedule()
+    cases = [
+        ("2026-01-12 23:58:00", "2026-01-13 01:02:00", "2026-01-13 01:01:00", 2),
+        ("2026-07-06 23:58:00", "2026-07-07 01:02:00", "2026-07-07 01:01:00", 3),
+    ]
+    for prev, nxt, missing, offset in cases:
+        start = _utc_from_server(prev, offset)
+        end = _utc_from_server(nxt, offset)
+        uncovered = _utc_from_server(missing, offset)
+        with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+            reject_internal_gaps(_index([start, end]), schedule)
+        assert str(uncovered) in str(caught.value)
+
+
+def test_unexplained_intraday_gap_still_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, default_session_schedule, reject_internal_gaps
+
+    schedule = default_session_schedule()
+    start = _utc_from_server("2026-01-12 12:00:00", 2)
+    end = _utc_from_server("2026-01-12 12:05:00", 2)
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index([start, end]), schedule)
+    assert str(start + pd.Timedelta(minutes=1)) in str(caught.value)
+
+
+def test_mismatched_schedule_identity_rejected_including_injected(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    path = tmp_path / "identity.csv"
+    _server_csv(path, stamps)
+    mismatched = _continuous_fixture_schedule()
+    from dataclasses import replace
+
+    mismatched = replace(mismatched, broker="OtherServer-Demo")
+    with pytest.raises(ScopedInputError, match="schedule identity"):
+        load_scoped_m1(
+            path,
+            bounds_path=bounds,
+            spec_path=spec,
+            allow_synthetic=True,
+            schedule=mismatched,
+        )
+
+    wrong_server = tmp_path / "wrong_server.json"
+    _write_pepperstone_spec(wrong_server, server_name="OtherServer-Demo")
+    with pytest.raises(ScopedInputError, match="schedule identity"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=wrong_server, allow_synthetic=True)
+
+    suffixed = tmp_path / "suffixed.json"
+    _write_pepperstone_spec(suffixed, symbol_suffix=".a")
+    with pytest.raises(ScopedInputError, match="schedule identity"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=suffixed, allow_synthetic=True)
+
+
+def test_gap_diagnostic_reports_all_gaps_without_writing_state(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from xauusd_research.research_v2.loader import diagnose_scoped_gaps
+
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    hole_start = pd.Timestamp("2026-03-03 10:00", tz="UTC")
+    hole_end = pd.Timestamp("2026-03-03 10:05", tz="UTC")
+    stamps = [ts for ts in stamps if not (hole_start < ts < hole_end)]
+    path = tmp_path / "diagnose_gaps.csv"
+    _server_csv(path, stamps)
+    state = tmp_path / "state_v2"
+    reports = tmp_path / "reports_v2"
+    rows = diagnose_scoped_gaps(
+        path,
+        bounds_path=bounds,
+        spec_path=spec,
+        allow_synthetic=True,
+        schedule=replace(_continuous_fixture_schedule(), broker="Pepperstone-Demo"),
+    )
+    assert rows
+    assert any(row["coverage"] == "uncovered" for row in rows)
+    assert any(row["coverage"] == "covered" for row in rows)
+    uncovered = next(row for row in rows if row["coverage"] == "uncovered")
+    assert uncovered["first_uncovered"]
+    assert uncovered["missing_minutes"] >= 1
+    assert "utc_start" in uncovered and "server_start" in uncovered
+    out = capsys.readouterr().out
+    assert "missing_minutes=" in out
+    assert "coverage=uncovered" in out
+    assert "server " in out or "server_start" in out
+    assert not state.exists()
+    assert not reports.exists()
+    assert not (tmp_path / "state").exists()
+
+
+def test_gap_diagnostic_preflight_before_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from xauusd_research.research_v2.loader import diagnose_scoped_gaps
+
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = list(pd.date_range(first, periods=6, freq="min", tz="UTC"))
+    path = tmp_path / "diagnose_late.csv"
+    _mt5_native_csv(path, stamps, late_bad_prices=True)
+    with pytest.raises(ScopedInputError, match="at or after validation_end"):
+        diagnose_scoped_gaps(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    out = capsys.readouterr().out
+    assert "missing_minutes=" not in out
+    assert "coverage=" not in out
+
+
+def test_gap_diagnostic_cli_does_not_run_evaluator(tmp_path: Path):
+    from xauusd_research.research_v2.cli import main
+
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_pepperstone_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    path = tmp_path / "diagnose_cli.csv"
+    _server_csv(path, stamps)
+    reports = tmp_path / "reports_v2"
+    state = tmp_path / "state_v2"
+    code = main(
+        [
+            "--csv",
+            str(path),
+            "--spec",
+            str(spec),
+            "--bounds",
+            str(bounds),
+            "--reports",
+            str(reports),
+            "--state",
+            str(state),
+            "--allow-synthetic",
+            "--diagnose-gaps",
+        ]
+    )
+    assert code in (0, 2)
+    assert not reports.exists()
+    assert not state.exists()
+    assert not (state / "variants.jsonl").exists()
+
+
+def test_protocol_documents_half_open_sessions_and_header_rules():
+    root = Path(__file__).resolve().parents[1]
+    doc = (root / "docs" / "research_v2_protocol.md").read_text(encoding="utf-8")
+    assert "half-open" in doc
+    assert "MetaQuotes" in doc
+    assert "does not establish every historical quote session" in doc
+    assert "angle-bracket" in doc or "angle bracket" in doc
+    assert "Pepperstone-Demo" in doc

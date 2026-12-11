@@ -11,7 +11,7 @@ from xauusd_research.config import Paths, SpecNotReadyError, assert_spec_ready, 
 from xauusd_research.data.loader import SyntheticDataError
 from xauusd_research.research.splits import SplitBoundsError
 from xauusd_research.research_v2.evaluate import run_research_v2
-from xauusd_research.research_v2.loader import ScopedInputError, load_scoped_m1
+from xauusd_research.research_v2.loader import ScopedInputError, diagnose_scoped_gaps, load_scoped_m1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +26,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reports", type=Path, default=None)
     parser.add_argument("--state", type=Path, default=None)
     parser.add_argument("--allow-synthetic", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--diagnose-gaps",
+        action="store_true",
+        help="Read-only gap diagnostic for an independently pre-scoped M1 file",
+    )
     return parser
 
 
@@ -39,6 +44,17 @@ def main(argv: list[str] | None = None) -> int:
     state = args.state or (paths.state_dir / "research_v2")
     try:
         assert_spec_ready(spec_path)
+        if args.diagnose_gaps:
+            rows = diagnose_scoped_gaps(
+                args.csv,
+                bounds_path=bounds_path,
+                spec_path=spec_path,
+                allow_synthetic=bool(args.allow_synthetic),
+            )
+            if any(row["coverage"] != "covered" for row in rows):
+                print("error: uncovered gaps are not valid", file=sys.stderr)
+                return 2
+            return 0
         scoped = load_scoped_m1(
             args.csv,
             bounds_path=bounds_path,

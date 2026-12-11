@@ -145,6 +145,11 @@
       "date": "2026-12-11",
       "amendment": "Scoped M1 internal gaps require documented closure coverage. Christmas 2024 exception remains unset.",
       "reason": "The empty-day rule and blanket two-hour tolerance do not prove that every missing minute belongs to a documented closed session."
+    },
+    {
+      "date": "2026-12-11",
+      "amendment": "Native MT5 angle-bracket headers, half-open Pepperstone-Demo sessions, and a read-only all-gap diagnostic.",
+      "reason": "Native exports use angle-bracket headers. MetaQuotes sessions exclude the listed close. Gap review must report uncovered minutes without treating them as valid."
     }
   ]
 }

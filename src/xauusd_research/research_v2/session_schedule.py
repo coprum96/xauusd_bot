@@ -53,12 +53,13 @@ class SessionSchedule:
     friday_session_end: str
     exceptions: tuple[DatedException, ...]
     hours_source: str
+    close_exclusive: bool = False
 
 
 def default_session_schedule() -> SessionSchedule:
-    """Pepperstone MT5 XAUUSD recurring hours. Dated historical exceptions stay unset."""
+    """Pepperstone-Demo MT5 XAUUSD recurring hours. Dated historical exceptions stay unset."""
     return SessionSchedule(
-        broker="Pepperstone",
+        broker="Pepperstone-Demo",
         platform="MT5",
         symbol="XAUUSD",
         timezone_name="Etc/GMT-2",
@@ -68,6 +69,7 @@ def default_session_schedule() -> SessionSchedule:
         friday_session_end="23:55",
         exceptions=(),
         hours_source=PEPPERSTONE_HOURS_SOURCE,
+        close_exclusive=True,
     )
 
 
@@ -100,6 +102,8 @@ def recurring_closed(utc_minute: pd.Timestamp, schedule: SessionSchedule) -> boo
         return True
     open_m = _minutes(schedule.session_open)
     end_m = _minutes(schedule.friday_session_end if weekday == 4 else schedule.weekday_session_end)
+    if schedule.close_exclusive:
+        return not (open_m <= minutes < end_m)
     return not (open_m <= minutes <= end_m)
 
 
@@ -107,11 +111,21 @@ def _covering_exceptions(minute: pd.Timestamp, schedule: SessionSchedule) -> lis
     return [exc for exc in schedule.exceptions if exc.start_utc <= minute < exc.end_utc]
 
 
-def reject_internal_gaps(index: pd.DatetimeIndex, schedule: SessionSchedule) -> list[dict[str, str]]:
-    """Accept a gap only when every missing minute is covered by documented closures."""
-    accepted: list[dict[str, str]] = []
+def minute_covered(minute: pd.Timestamp, schedule: SessionSchedule) -> tuple[bool, list[str]]:
+    """Return whether a missing UTC minute is covered, plus any exception sources."""
+    hits = _covering_exceptions(minute, schedule)
+    if hits:
+        return True, [exc.source for exc in hits]
+    if recurring_closed(minute, schedule):
+        return True, []
+    return False, []
+
+
+def inspect_internal_gaps(index: pd.DatetimeIndex, schedule: SessionSchedule) -> list[dict[str, object]]:
+    """Describe every gap using the same closure predicate as the strict loader."""
+    rows: list[dict[str, object]] = []
     if len(index) < 2:
-        return accepted
+        return rows
     previous = pd.Timestamp(index[0]).tz_convert("UTC")
     for stamp in index[1:]:
         current = pd.Timestamp(stamp).tz_convert("UTC")
@@ -122,19 +136,51 @@ def reject_internal_gaps(index: pd.DatetimeIndex, schedule: SessionSchedule) -> 
         first_uncovered: pd.Timestamp | None = None
         sources: list[str] = []
         used_exception = False
+        covered_minutes = 0
+        missing_minutes = 0
         minute = previous + pd.Timedelta(minutes=1)
         while minute < current:
-            hits = _covering_exceptions(minute, schedule)
-            if hits:
-                used_exception = True
-                for exc in hits:
-                    if exc.source not in sources:
-                        sources.append(exc.source)
-            elif not recurring_closed(minute, schedule):
+            missing_minutes += 1
+            covered, hit_sources = minute_covered(minute, schedule)
+            if covered:
+                covered_minutes += 1
+                if hit_sources:
+                    used_exception = True
+                    for source in hit_sources:
+                        if source not in sources:
+                            sources.append(source)
+            elif first_uncovered is None:
                 first_uncovered = minute
-                break
             minute = minute + pd.Timedelta(minutes=1)
-        if delta > MAX_HOLIDAY_GAP:
+        over_cap = delta > MAX_HOLIDAY_GAP
+        covered = first_uncovered is None and not over_cap
+        rows.append(
+            {
+                "start": previous,
+                "end": current,
+                "duration": delta,
+                "missing_minutes": missing_minutes,
+                "covered_minutes": covered_minutes,
+                "coverage": "covered" if covered else "uncovered",
+                "first_uncovered": first_uncovered,
+                "used_exception": used_exception,
+                "source": ",".join(sources),
+                "over_cap": over_cap,
+            }
+        )
+        previous = current
+    return rows
+
+
+def reject_internal_gaps(index: pd.DatetimeIndex, schedule: SessionSchedule) -> list[dict[str, str]]:
+    """Accept a gap only when every missing minute is covered by documented closures."""
+    accepted: list[dict[str, str]] = []
+    for gap in inspect_internal_gaps(index, schedule):
+        previous = gap["start"]
+        current = gap["end"]
+        delta = gap["duration"]
+        first_uncovered = gap["first_uncovered"]
+        if gap["over_cap"]:
             extra = (
                 f"; first uncovered UTC minute {first_uncovered}" if first_uncovered is not None else ""
             )
@@ -145,14 +191,13 @@ def reject_internal_gaps(index: pd.DatetimeIndex, schedule: SessionSchedule) -> 
             raise SessionGapError(
                 f"internal gap {previous} → {current}: first uncovered UTC minute {first_uncovered}"
             )
-        if used_exception:
+        if gap["used_exception"]:
             accepted.append(
                 {
                     "start": str(previous),
                     "end": str(current),
                     "duration": str(delta),
-                    "source": ",".join(sources),
+                    "source": str(gap["source"]),
                 }
             )
-        previous = current
     return accepted
