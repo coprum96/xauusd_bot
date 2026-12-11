@@ -14,6 +14,26 @@ On stop, including Ctrl+C, the process manages ownership-verified exits once mor
 
 The kill switch and a stale or uncovered news calendar block new entries. They do not block an ownership-verified protective exit.
 
+## Live news calendar
+
+Demo entries use a separate live calendar, not the historical research file `config/news_calendar.csv`. Supply verified coverage in `config/demo/xauusd_live_news.json`, or pass `--live-news` with that file's path. The schema is `config/demo/xauusd_live_news.schema.json`. The example file contains placeholders and is not valid coverage.
+
+Required fields:
+
+- `coverage_start_utc` and `coverage_end_utc`: the verified window, each with an explicit timezone.
+- `verified_at_utc`: when that coverage was checked, with an explicit timezone. It must not be later than the current time, and it must be no more than 24 hours old. Coverage may be verified before the window starts.
+- `events`: USD high-impact events inside the window. Each event must use currency `USD` and impact `high`. Use an empty list when the covered days have no such events. Do not invent events.
+
+The runner reloads and validates this file on every cycle. Coverage must include the entry time minus 30 minutes through the entry time plus 15 minutes. Missing, invalid, or stale coverage blocks new entries. It does not block an ownership-verified protective exit.
+
+## Entry accounting
+
+A shared maximum of five new gold entries applies per Israel day across both setups. A lower configured `max_trades_per_day` is respected, and a configured limit above five is rejected. An uncertain entry reserves one slot until it is settled. Partial fills count once. Closes do not count as entries. New risk stays blocked while a fill or close is still unaccounted for, including a closed ticket whose deal history is incomplete.
+
+Close and SL/TP modification intents are saved before sending. PLACED, timeout, disconnect, and missing replies stay pending across cycles, shutdown, and restart. Unchanged volume or stops do not prove rejection. The earlier request is not retried until broker evidence settles it for the exact gold ticket.
+
+Shutdown stays no-send unless demo orders were explicitly enabled. Even then, shutdown does not open a new entry.
+
 ## Risk config schema
 
 Required fields, all explicit and finite. Missing values and placeholders are rejected. Defaults are not inferred. GBPJPY risk numbers are not used. The USD daily loss cap requires a USD account. Sizing uses the broker loss tick value when the terminal provides one, otherwise the verified positive tick value.
@@ -23,7 +43,7 @@ Required fields, all explicit and finite. Missing values and placeholders are re
 | `risk_per_trade_pct` | number | greater than 0 and finite |
 | `max_concurrent_exposure_lots` | number | greater than 0 and finite |
 | `max_daily_loss_usd` | number | greater than 0 and finite |
-| `max_trades_per_day` | integer | at least 1 |
+| `max_trades_per_day` | integer | at least 1 and at most 5 |
 
 The example file `config/demo/xauusd_risk.example.json` contains placeholders and cannot enable orders.
 
@@ -36,10 +56,10 @@ cd C:\path\to\xauusd
 .\.venv\Scripts\Activate.ps1
 python -m xauusd_research.demo risk-schema
 python -m xauusd_research.demo preflight --symbol XAUUSD --max-quote-age-seconds 15
-python -m xauusd_research.demo demo-run --preset both --max-quote-age-seconds 15 --once
+python -m xauusd_research.demo demo-run --preset both --max-quote-age-seconds 15 --live-news config\demo\xauusd_live_news.json --once
 ```
 
-`config\demo\xauusd_risk.json` must be created from reviewed gold limits before any later opt-in. The placeholder example is rejected.
+`config\demo\xauusd_risk.json` must be created from reviewed gold limits before any later opt-in. The placeholder example is rejected. `config\demo\xauusd_live_news.json` must contain verified live coverage before entries can proceed.
 
 Gold runtime paths:
 

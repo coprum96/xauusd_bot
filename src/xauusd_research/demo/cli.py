@@ -13,9 +13,9 @@ from xauusd_research.config import Paths
 from xauusd_research.demo.errors import DemoError
 from xauusd_research.demo.preflight import run_preflight
 from xauusd_research.demo.risk_config import SCHEMA
+from xauusd_research.demo.constants import LIVE_NEWS_RELATIVE
 from xauusd_research.demo.runner import GoldDemoRunner
 from xauusd_research.demo.terminal import Mt5Terminal
-from xauusd_research.news import load_news_calendar
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-quote-age-seconds", type=float, required=True)
     run.add_argument("--enable-demo-orders", action="store_true", help="Explicit opt-in for DEMO orders")
     run.add_argument("--risk-config", type=Path, default=None)
+    run.add_argument(
+        "--live-news",
+        type=Path,
+        default=None,
+        help="Live USD high-impact calendar with explicit coverage. Defaults to config/demo/xauusd_live_news.json.",
+    )
     run.add_argument("--once", action="store_true", help="Run a single evaluation cycle")
     run.add_argument("--print-schema", action="store_true")
 
@@ -81,8 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(preflight_payload(report), indent=2))
             return 0
-        news_path = Paths().news_csv
-        news = load_news_calendar(news_path) if news_path.is_file() else None
+        live_news = args.live_news if args.live_news is not None else root / LIVE_NEWS_RELATIVE
         runner = GoldDemoRunner(
             terminal,
             root=root,
@@ -91,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset,
             enable_demo_orders=bool(args.enable_demo_orders),
             risk_config_path=args.risk_config,
-            news=news,
+            live_news_path=live_news,
             now_fn=lambda: pd.Timestamp.now(tz="UTC"),
         )
         try:

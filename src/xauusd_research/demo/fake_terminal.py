@@ -115,6 +115,22 @@ class FakeTerminal:
             return list(self.orders)
         return [order for order in self.orders if order.symbol == symbol]
 
+    def history_orders_get(self, *args: Any, **kwargs: Any) -> Any:
+        if not args and not kwargs:
+            return None
+        rows = list(self.orders)
+        if "ticket" in kwargs:
+            want = int(kwargs["ticket"])
+            rows = [order for order in rows if int(getattr(order, "ticket", 0) or 0) == want]
+        if "position" in kwargs:
+            want = int(kwargs["position"])
+            rows = [
+                order
+                for order in rows
+                if int(getattr(order, "position_id", getattr(order, "position", 0)) or 0) == want
+            ]
+        return rows
+
     def history_deals_get(self, *args: Any, **kwargs: Any) -> Any:
         if not args and not kwargs:
             return None
@@ -145,6 +161,8 @@ class FakeTerminal:
             return _ns(retcode=10006, comment="rejected", order=0, price=0.0, deal=0)
         if self.send_mode == "unknown":
             return _ns(retcode=10012, comment="timeout", order=0, price=0.0, deal=0)
+        if self.send_mode == "placed":
+            return _ns(retcode=10008, comment="placed", order=0, price=0.0, deal=0)
         if self.send_mode == "exception":
             raise TimeoutError("order_send timed out")
         if self.send_mode == "partial" and "position" not in request:

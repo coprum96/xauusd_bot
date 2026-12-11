@@ -27,8 +27,42 @@ TRADE_RETCODE_DONE_PARTIAL = 10010
 TRADE_RETCODE_TIMEOUT = 10012
 SUCCESS_RETCODES = frozenset({TRADE_RETCODE_PLACED, TRADE_RETCODE_DONE, TRADE_RETCODE_DONE_PARTIAL})
 UNKNOWN_RETCODES = frozenset({TRADE_RETCODE_TIMEOUT, 10031})  # timeout / connection
+DEFINITIVE_REJECT_RETCODES = frozenset(
+    {
+        10004,
+        10006,
+        10007,
+        10013,
+        10014,
+        10015,
+        10016,
+        10017,
+        10018,
+        10019,
+        10020,
+        10021,
+        10022,
+        10026,
+        10030,
+        10033,
+        10034,
+        10035,
+        10038,
+        10040,
+        10044,
+        10045,
+        10046,
+    }
+)
+ORDER_STATE_CANCELED = 2
+ORDER_STATE_FILLED = 4
+ORDER_STATE_REJECTED = 5
+ORDER_STATE_EXPIRED = 6
+LIVE_NEWS_MAX_AGE_HOURS = 24
 
 PRIMARY_PRESETS = ("london_sweep_reclaim", "ny_compressed_orb_retest")
+SHARED_MAX_NEW_ENTRIES_PER_DAY = 5
+LIVE_NEWS_RELATIVE = "config/demo/xauusd_live_news.json"
 
 PLACEHOLDER_MARKERS = (
     "FILL",

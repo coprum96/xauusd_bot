@@ -1627,3 +1627,291 @@ def test_infinite_risk_limit_is_rejected():
                 "max_trades_per_day": 2,
             }
         )
+
+
+def _owned_position(ticket: int, *, sl: float, tp: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        ticket=ticket,
+        symbol="XAUUSD",
+        magic=GOLD_MAGIC,
+        volume=0.10,
+        price_open=1990.5,
+        sl=sl,
+        tp=tp,
+        type=0,
+        comment="xau_v2_demo",
+        time=0,
+    )
+
+
+def _owned_state(ticket: int, *, sl: float, tp: float, flatten: str) -> GoldDemoState:
+    return GoldDemoState(
+        day="2026-01-12",
+        reconciled={
+            str(ticket): {
+                "symbol": "XAUUSD",
+                "magic": GOLD_MAGIC,
+                "volume": 0.10,
+                "direction": "long",
+                "sl": sl,
+                "tp": tp,
+                "flatten_utc": flatten,
+            }
+        },
+    )
+
+
+def test_ambiguous_close_stays_pending_across_restart_and_shutdown(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(_owned_position(55, sl=1989.0, tp=2000.0))
+    terminal.send_mode = "placed"
+    save_state(tmp_path / STATE_RELATIVE, _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"))
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    runner.run_once()
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert state.pending is not None
+    assert state.pending["kind"] == "close"
+    assert len(terminal.mutations) == 1
+    assert terminal.positions and int(terminal.positions[0].ticket) == 55
+
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+    assert load_state(tmp_path / STATE_RELATIVE).pending["kind"] == "close"
+
+    restarted = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    restarted.run(once=True)
+    assert len(terminal.mutations) == 1
+    pending = load_state(tmp_path / STATE_RELATIVE).pending
+    assert pending is not None
+    assert pending["kind"] == "close"
+    assert pending["ticket"] == "55"
+
+
+def test_ambiguous_modify_stays_pending_across_restart_and_shutdown(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:10:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(_owned_position(61, sl=0.0, tp=0.0))
+    terminal.send_mode = "unknown"
+    save_state(tmp_path / STATE_RELATIVE, _owned_state(61, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"))
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    runner.run_once()
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert state.pending is not None
+    assert state.pending["kind"] == "modify"
+    assert len(terminal.mutations) == 1
+    assert float(terminal.positions[0].sl) == 0.0
+
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+
+    restarted = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    restarted.run(once=True)
+    assert len(terminal.mutations) == 1
+    pending = load_state(tmp_path / STATE_RELATIVE).pending
+    assert pending is not None
+    assert pending["kind"] == "modify"
+    assert float(terminal.positions[0].sl) == 0.0
+
+
+def test_invalid_news_coverage_blocks_entry_but_not_due_exit(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    bad = tmp_path / "live_news.json"
+    bad.write_text("{not-json", encoding="utf-8")
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        live_news_path=bad,
+    ).run_once()
+    assert result.sent == 0
+    assert "stale_news" in result.skipped
+    assert terminal.mutations == []
+
+    flatten_at = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    closer = _ready_terminal(flatten_at, 1990.50, 1990.54)
+    closer.positions.append(_owned_position(55, sl=1989.0, tp=2000.0))
+    save_state(
+        tmp_path / "exit" / STATE_RELATIVE,
+        _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"),
+    )
+    closed = _runner(
+        tmp_path / "exit",
+        closer,
+        flatten_at,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        live_news_path=bad,
+    ).run_once()
+    assert closed.closed == 1
+    assert closer.mutations[0]["position"] == 55
+
+
+def test_incomplete_deal_history_blocks_new_entry(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            awaiting_pnl={"55": {"symbol": "XAUUSD", "magic": GOLD_MAGIC, "volume": 0.10}},
+        ),
+    )
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 0
+    assert "unaccounted_close" in result.skipped
+    assert terminal.mutations == []
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert "55" in state.awaiting_pnl
+    assert "55" not in state.booked_close_tickets
+
+
+def test_sixth_combined_entry_is_blocked(tmp_path: Path):
+    with pytest.raises(RiskConfigError, match="5"):
+        parse_risk_config(
+            {
+                "risk_per_trade_pct": 0.25,
+                "max_concurrent_exposure_lots": 1.0,
+                "max_daily_loss_usd": 250.0,
+                "max_trades_per_day": 6,
+            }
+        )
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    save_state(tmp_path / STATE_RELATIVE, GoldDemoState(day="2026-01-12", trades=5))
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset=["both"],
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path, max_trades_per_day=5),
+    ).run_once()
+    assert result.sent == 0
+    assert "max_trades" in result.skipped
+    assert terminal.mutations == []
+
+    lower = _ready_terminal(now, 1990.50, 1990.54)
+    save_state(tmp_path / "lower" / STATE_RELATIVE, GoldDemoState(day="2026-01-12", trades=2))
+    capped = _runner(
+        tmp_path / "lower",
+        lower,
+        now,
+        london_long_frame(),
+        preset=["both"],
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path, max_trades_per_day=2),
+    ).run_once()
+    assert capped.sent == 0
+    assert "max_trades" in capped.skipped
+    assert lower.mutations == []
+
+
+def test_shutdown_without_opt_in_sends_nothing(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(_owned_position(55, sl=0.0, tp=0.0))
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"),
+    )
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        now_fn=lambda: now,
+    )
+    result = runner.run(once=True)
+    assert result.sent == 0
+    assert terminal.mutations == []
+    assert terminal.checks == []
+
+
+def test_live_news_empty_events_need_explicit_coverage(tmp_path: Path):
+    from xauusd_research.demo.live_news import live_news_covers_entry, load_live_news
+
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    path = tmp_path / "live_news.json"
+    path.write_text(
+        json.dumps(
+            {
+                "coverage_start_utc": "2026-01-10T00:00:00+00:00",
+                "coverage_end_utc": "2026-01-14T00:00:00+00:00",
+                "verified_at_utc": "2026-01-12T06:00:00+00:00",
+                "events": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    snapshot = load_live_news(path)
+    assert snapshot.ok
+    assert snapshot.calendar is not None
+    assert snapshot.calendar.events == []
+    assert live_news_covers_entry(snapshot, now)
+    stale = tmp_path / "stale.json"
+    stale.write_text(
+        json.dumps(
+            {
+                "coverage_start_utc": "2026-01-01T00:00:00+00:00",
+                "coverage_end_utc": "2026-01-02T00:00:00+00:00",
+                "verified_at_utc": "2026-01-01T06:00:00+00:00",
+                "events": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not live_news_covers_entry(load_live_news(stale), now)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from xauusd_research.demo.constants import PLACEHOLDER_MARKERS
+from xauusd_research.demo.constants import PLACEHOLDER_MARKERS, SHARED_MAX_NEW_ENTRIES_PER_DAY
 from xauusd_research.demo.errors import RiskConfigError
 
 REQUIRED_FIELDS = (
@@ -41,7 +41,8 @@ SCHEMA = {
         "max_trades_per_day": {
             "type": "integer",
             "minimum": 1,
-            "description": "Maximum gold entries for the Israel day.",
+            "maximum": 5,
+            "description": "Maximum gold entries for the Israel day. Shared across both setups and capped at 5.",
         },
     },
 }
@@ -97,6 +98,8 @@ def parse_risk_config(raw: dict[str, Any] | None) -> GoldRiskConfig:
         raise RiskConfigError("max_trades_per_day must be an integer")
     if trades_raw < 1:
         raise RiskConfigError("max_trades_per_day must be at least 1")
+    if trades_raw > SHARED_MAX_NEW_ENTRIES_PER_DAY:
+        raise RiskConfigError("max_trades_per_day must not exceed 5")
     return GoldRiskConfig(
         risk_per_trade_pct=risk,
         max_concurrent_exposure_lots=exposure,

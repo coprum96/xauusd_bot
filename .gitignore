@@ -24,6 +24,7 @@ logs/*
 logs/xauusd_demo/
 state/xauusd_demo/
 config/demo/xauusd_risk.json
+config/demo/xauusd_live_news.json
 reports/*
 !reports/.gitkeep
 !reports/.gitkeep_tree

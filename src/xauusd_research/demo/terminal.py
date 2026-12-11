@@ -76,6 +76,12 @@ class Mt5Terminal:
             return self.mt5.orders_get()
         return self.mt5.orders_get(symbol=symbol)
 
+    def history_orders_get(self, *args: Any, **kwargs: Any) -> Any:
+        getter = getattr(self.mt5, "history_orders_get", None)
+        if not callable(getter):
+            return None
+        return getter(*args, **kwargs)
+
     def history_deals_get(self, *args: Any, **kwargs: Any) -> Any:
         return self.mt5.history_deals_get(*args, **kwargs)
 
