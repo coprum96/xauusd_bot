@@ -25,8 +25,10 @@ from xauusd_research.demo.constants import (
     SHARED_MAX_NEW_ENTRIES_PER_DAY,
     STATE_RELATIVE,
     DEFINITIVE_REJECT_RETCODES,
+    ORDER_FINAL_STATES,
     ORDER_STATE_CANCELED,
     ORDER_STATE_EXPIRED,
+    ORDER_STATE_FILLED,
     ORDER_STATE_REJECTED,
     SUCCESS_RETCODES,
     TRADE_RETCODE_DONE,
@@ -55,8 +57,13 @@ from xauusd_research.demo.guards import (
 from xauusd_research.demo.lock import GoldProcessLock
 from xauusd_research.demo.preflight import LiveSymbolSpec, read_fresh_quote, read_live_spec, run_preflight
 from xauusd_research.demo.risk_config import GoldRiskConfig, load_risk_config
-from xauusd_research.demo.sizing_live import lots_for_risk
-from xauusd_research.demo.live_news import LiveNewsSnapshot, live_news_covers_entry, load_live_news
+from xauusd_research.demo.sizing_live import lots_for_risk, open_risk_usd
+from xauusd_research.demo.live_news import (
+    LiveNewsSnapshot,
+    live_news_blocks_entry,
+    live_news_covers_entry,
+    load_live_news,
+)
 from xauusd_research.demo.state import GoldDemoState, load_state, save_state
 from xauusd_research.news import NewsCalendar
 from xauusd_research.research_v2.bars import complete_closed_m5
@@ -342,12 +349,32 @@ class GoldDemoRunner:
         self.live_news = load_live_news(self.live_news_path)
         self.news = self.live_news.calendar
 
-    def _news_allows_entry(self) -> bool:
+    def _news_allows_entry(self, confirm: pd.Timestamp | None = None) -> bool:
         if self.live_news_path is not None:
             if self.live_news is None:
                 return False
-            return live_news_covers_entry(self.live_news, self.now)
+            return live_news_covers_entry(self.live_news, self.now, confirm)
         return news_covers_entry(self.news, self.now)
+
+    def _unknown_open_risk(self, spec: LiveSymbolSpec) -> str:
+        if not self.state.reconciled:
+            return ""
+        positions = {str(position_ticket(pos)): pos for pos in self._positions()}
+        for ticket, record in self.state.reconciled.items():
+            pos = positions.get(ticket)
+            if pos is None:
+                return "unknown_open_risk"
+            ok, measured, reason = open_risk_usd(
+                fill_price=getattr(pos, "price_open", None),
+                volume=getattr(pos, "volume", None),
+                stop=getattr(pos, "sl", None),
+                verified_stop=record.get("sl"),
+                spec=spec,
+            )
+            if not ok:
+                return reason
+            record["open_risk_usd"] = measured
+        return ""
 
     def _unaccounted_blocks_entry(self) -> str:
         if self.state.pending is not None:
@@ -488,6 +515,15 @@ class GoldDemoRunner:
         if len(live) > 1:
             raise OwnershipError("close ticket matches more than one position")
         if not live:
+            order = self._exact_close_order(ticket, pending)
+            if order is not None and int(getattr(order, "state", -1)) not in ORDER_FINAL_STATES:
+                self.state.pending = pending
+                self._log(None, "reconcile", "close order is not final; not retried")
+                return
+            if order is not None and not self._close_fills_reconciled(ticket, pending, live_volume=0.0):
+                self.state.pending = pending
+                self._log(None, "reconcile", "close fills are not reconciled; not retried")
+                return
             record = self.state.reconciled.get(ticket) or self.state.awaiting_pnl.get(ticket) or {
                 "symbol": GOLD_SYMBOL,
                 "magic": GOLD_MAGIC,
@@ -506,42 +542,123 @@ class GoldDemoRunner:
             raise OwnershipError("pending close ticket ownership changed")
         live_volume = float(getattr(fresh, "volume", 0.0))
         requested = float(pending.get("volume", 0.0))
-        if live_volume + 1e-9 < requested and ticket in self.state.reconciled:
-            deals = self.terminal.history_deals_get(position=int(ticket))
-            if deals is None:
-                raise PreflightError("deal history is missing while reconciling a close")
-            submitted_raw = pending.get("submitted_utc")
-            submitted = pd.Timestamp(submitted_raw) if submitted_raw else None
-            if submitted is not None and submitted.tzinfo is None:
-                submitted = submitted.tz_localize("UTC")
-            exit_seen = False
-            for deal in deals:
-                if str(getattr(deal, "position_id", getattr(deal, "position", ""))) != ticket:
-                    continue
-                if str(getattr(deal, "symbol", GOLD_SYMBOL)) != GOLD_SYMBOL:
-                    continue
-                if int(getattr(deal, "entry", 0) or 0) not in {1, 3}:
-                    continue
-                raw_time = getattr(deal, "time", None)
-                if submitted is not None and raw_time:
-                    deal_utc = server_epoch_to_utc(raw_time, dst_rule=SERVER_DST_RULE)
-                    if deal_utc + pd.Timedelta(seconds=2) < submitted:
-                        continue
-                exit_seen = True
-                break
-            if exit_seen:
+        order = self._exact_close_order(ticket, pending)
+        if order is None or int(getattr(order, "state", -1)) not in ORDER_FINAL_STATES:
+            if str(pending.get("status")) != "rejected":
+                pending["status"] = "unknown"
+            self.state.pending = pending
+            self._log(None, "reconcile", "unsettled close not retried")
+            return
+        if not self._close_fills_reconciled(ticket, pending, live_volume=live_volume):
+            self.state.pending = pending
+            self._log(None, "reconcile", "close fills are not reconciled; not retried")
+            return
+        state = int(getattr(order, "state", -1))
+        if state == ORDER_STATE_FILLED and live_volume <= 1e-9:
+            record = self.state.reconciled.pop(ticket, None) or {
+                "symbol": GOLD_SYMBOL,
+                "magic": GOLD_MAGIC,
+            }
+            self.state.awaiting_pnl[ticket] = dict(record)
+            self.state.pending = None
+            self._book_awaiting()
+            return
+        if state in {ORDER_STATE_CANCELED, ORDER_STATE_EXPIRED, ORDER_STATE_REJECTED} and live_volume > 1e-9:
+            if ticket in self.state.reconciled:
                 self.state.reconciled[ticket]["volume"] = live_volume
-                self.state.pending = None
-                self._log(None, "reconcile", f"partial close observed for ticket {ticket}")
-                return
-        if self._close_rejected_by_history(ticket, pending) and abs(live_volume - requested) <= 1e-9:
+            self.state.pending = None
+            self._log(None, "reconcile", f"close remainder canceled for ticket {ticket}; one follow-up allowed")
+            return
+        if state == ORDER_STATE_FILLED and live_volume + 1e-9 < requested and ticket in self.state.reconciled:
+            self.state.reconciled[ticket]["volume"] = live_volume
+            self.state.pending = None
+            self._log(None, "reconcile", f"close order filled for ticket {ticket}")
+            return
+        if state == ORDER_STATE_REJECTED and abs(live_volume - requested) <= 1e-9:
             self.state.pending = None
             self._log(None, "reconcile", f"close ticket {ticket} rejection confirmed by order history")
             return
-        if str(pending.get("status")) != "rejected":
-            pending["status"] = "unknown"
         self.state.pending = pending
         self._log(None, "reconcile", "unsettled close not retried")
+
+    def _exact_close_order(self, ticket: str, pending: dict[str, Any]) -> Any | None:
+        wanted = pending.get("order")
+        candidates: list[Any] = []
+        live_orders = self.terminal.orders_get(symbol=GOLD_SYMBOL)
+        if live_orders is None:
+            return None
+        candidates.extend(list(live_orders))
+        getter = getattr(self.terminal, "history_orders_get", None)
+        if callable(getter):
+            history = getter(position=int(ticket))
+            if history is None:
+                return None
+            candidates.extend(list(history))
+        submitted_raw = pending.get("submitted_utc")
+        submitted = None
+        if submitted_raw:
+            submitted = pd.Timestamp(submitted_raw)
+            if submitted.tzinfo is None:
+                submitted = submitted.tz_localize("UTC")
+        matches = []
+        seen: set[int] = set()
+        for order in candidates:
+            order_ticket = int(getattr(order, "ticket", 0) or 0)
+            if order_ticket in seen:
+                continue
+            seen.add(order_ticket)
+            if wanted not in {None, "", 0, "0"} and order_ticket != int(wanted):
+                continue
+            if str(getattr(order, "symbol", "")) != GOLD_SYMBOL:
+                continue
+            magic = int(getattr(order, "magic", 0) or 0)
+            if magic not in {0, GOLD_MAGIC}:
+                continue
+            if str(getattr(order, "comment", "")) not in {"", "xau_v2_flat"}:
+                continue
+            position_id = str(getattr(order, "position_id", getattr(order, "position", ticket)))
+            if position_id not in {ticket, "0", ""}:
+                continue
+            raw_time = getattr(order, "time_setup", getattr(order, "time", None))
+            if submitted is not None and raw_time:
+                order_utc = server_epoch_to_utc(raw_time, dst_rule=SERVER_DST_RULE)
+                if order_utc + pd.Timedelta(seconds=2) < submitted:
+                    continue
+            matches.append(order)
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    def _close_fills_reconciled(self, ticket: str, pending: dict[str, Any], *, live_volume: float) -> bool:
+        deals = self.terminal.history_deals_get(position=int(ticket))
+        if deals is None:
+            raise PreflightError("deal history is missing while reconciling a close")
+        submitted_raw = pending.get("submitted_utc")
+        submitted = pd.Timestamp(submitted_raw) if submitted_raw else None
+        if submitted is not None and submitted.tzinfo is None:
+            submitted = submitted.tz_localize("UTC")
+        order_ticket = pending.get("order")
+        filled = 0.0
+        for deal in deals:
+            if str(getattr(deal, "position_id", getattr(deal, "position", ""))) != ticket:
+                continue
+            if str(getattr(deal, "symbol", GOLD_SYMBOL)) != GOLD_SYMBOL:
+                continue
+            if int(getattr(deal, "entry", 0) or 0) not in {1, 3}:
+                continue
+            deal_order = getattr(deal, "order", None)
+            if order_ticket not in {None, "", 0, "0"} and deal_order not in {None, "", 0} and int(deal_order) != int(order_ticket):
+                continue
+            raw_time = getattr(deal, "time", None)
+            if submitted is not None and raw_time:
+                deal_utc = server_epoch_to_utc(raw_time, dst_rule=SERVER_DST_RULE)
+                if deal_utc + pd.Timedelta(seconds=2) < submitted:
+                    continue
+            filled += float(getattr(deal, "volume", 0.0) or 0.0)
+        expected = float(pending.get("volume", 0.0)) - float(live_volume)
+        if expected < -1e-9:
+            return False
+        return abs(filled - expected) <= 1e-9
 
     def _entry_rejected_by_history(self, pending: dict[str, Any]) -> bool:
         getter = getattr(self.terminal, "history_orders_get", None)
@@ -809,13 +926,24 @@ class GoldDemoRunner:
             return ""
         if key in self.state.attempted_signals:
             return "already_attempted"
+        if self.enable_demo_orders:
+            unknown = self._unknown_open_risk(spec)
+            if unknown:
+                return unknown
         blocked = self._unaccounted_blocks_entry()
         if blocked:
             return blocked
         if self.kill_path.exists():
             return "kill_switch"
-        if not self._news_allows_entry():
+        if not self._news_allows_entry(setup.confirm_close):
             return "stale_news"
+        if (
+            self.live_news_path is not None
+            and self.live_news is not None
+            and live_news_blocks_entry(self.live_news, self.now, setup.confirm_close)
+        ):
+            self.state.attempted_signals.append(key)
+            return "news_blackout"
         if self.defaults.avoid_friday_late and (
             is_friday_late_israel(setup.confirm_close) or is_friday_late_israel(self.now)
         ):
@@ -892,6 +1020,9 @@ class GoldDemoRunner:
 
         if self.risk is None or self._risk_blocked:
             return "risk_config_unavailable"
+        unknown = self._unknown_open_risk(spec)
+        if unknown:
+            return unknown
         currency = str(getattr(self._refresh_account(), "currency", "") or "")
         if currency != "USD":
             return "non_usd_account"
@@ -1036,6 +1167,16 @@ class GoldDemoRunner:
             "signal_key": key,
             "risk_usd": float(risk_usd),
         }
+        ok_risk, measured, _reason = open_risk_usd(
+            fill_price=getattr(actual, "price_open", None),
+            volume=getattr(actual, "volume", None),
+            stop=getattr(actual, "sl", None),
+            verified_stop=float(sl_px),
+            spec=spec,
+        )
+        if ok_risk:
+            self.state.reconciled[str(actual.ticket)]["open_risk_usd"] = measured
+            self.state.reconciled[str(actual.ticket)]["risk_usd"] = measured
         self.state.pending = None
         self.state.trades += 1
         self._log(setup, "sent", f"ticket {actual.ticket} volume {float(actual.volume)}")
@@ -1150,6 +1291,9 @@ class GoldDemoRunner:
                 save_state(self.state_path, self.state)
                 continue
             retcode = int(getattr(result, "retcode", -1))
+            order_ticket = int(getattr(result, "order", 0) or 0)
+            if order_ticket > 0 and self.state.pending is not None:
+                self.state.pending["order"] = order_ticket
             if retcode in UNKNOWN_RETCODES or retcode == 10008:
                 self.state.pending["status"] = "unknown"
                 save_state(self.state_path, self.state)
@@ -1178,15 +1322,12 @@ class GoldDemoRunner:
                 live = still[0]
                 if int(getattr(live, "magic", 0)) != GOLD_MAGIC or str(getattr(live, "symbol", "")) != GOLD_SYMBOL:
                     raise OwnershipError("close ticket ownership changed after send")
-                if float(live.volume) + 1e-9 < float(fresh.volume):
-                    record["volume"] = float(live.volume)
-                    self.state.reconciled[ticket] = record
-                    self.state.pending = None
+                self.state.pending["status"] = "unknown"
+                save_state(self.state_path, self.state)
+                self.reconcile()
+                if self.state.pending is None and ticket in self.state.reconciled:
                     closed += 1
                     self._log(None, "flatten", f"ticket {ticket} partial")
-                else:
-                    self.state.pending["status"] = "unknown"
-                    save_state(self.state_path, self.state)
                 continue
             self.state.pending = None
             self.state.awaiting_pnl[ticket] = dict(record)

@@ -1881,6 +1881,264 @@ def test_shutdown_without_opt_in_sends_nothing(tmp_path: Path):
     assert terminal.checks == []
 
 
+def test_working_partial_close_is_not_followed_by_remainder_close(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.symbol.trade_exemode = 3
+    terminal.symbol.filling_mode = 0
+    terminal.positions.append(_owned_position(55, sl=1989.0, tp=2000.0))
+    terminal.send_mode = "placed_partial"
+    save_state(tmp_path / STATE_RELATIVE, _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"))
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+    assert terminal.mutations[0]["type_filling"] == 2
+    assert abs(float(terminal.positions[0].volume) - 0.06) < 1e-9
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+    pending = load_state(tmp_path / STATE_RELATIVE).pending
+    assert pending is not None
+    assert pending["kind"] == "close"
+
+    restarted = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    restarted.run(once=True)
+    assert len(terminal.mutations) == 1
+    pending = load_state(tmp_path / STATE_RELATIVE).pending
+    assert pending is not None
+    assert pending["kind"] == "close"
+    assert abs(float(terminal.positions[0].volume) - 0.06) < 1e-9
+
+
+def test_canceled_partial_close_allows_one_sized_follow_up(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.symbol.trade_exemode = 3
+    terminal.symbol.filling_mode = 0
+    terminal.positions.append(_owned_position(55, sl=1989.0, tp=2000.0))
+    terminal.send_mode = "placed_partial"
+    save_state(tmp_path / STATE_RELATIVE, _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"))
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+    terminal.orders[0].state = 2
+    terminal.send_mode = "success"
+    runner.run_once()
+    assert len(terminal.mutations) == 2
+    assert abs(float(terminal.mutations[1]["volume"]) - 0.06) < 1e-9
+    assert terminal.mutations[1]["position"] == 55
+    runner.run_once()
+    assert len(terminal.mutations) == 2
+
+
+def _write_live_news(path: Path, *, start: str, end: str, verified: str, events: list[dict]) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "coverage_start_utc": start,
+                "coverage_end_utc": end,
+                "verified_at_utc": verified,
+                "events": events,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_news_coverage_window_and_qualifying_event(tmp_path: Path):
+    from xauusd_research.demo.live_news import live_news_blocks_entry, live_news_covers_entry, load_live_news
+
+    at = pd.Timestamp("2026-01-12 15:00:00", tz="UTC")
+    short = tmp_path / "short.json"
+    _write_live_news(
+        short,
+        start="2026-01-12T14:00:00+00:00",
+        end="2026-01-12T15:15:00+00:00",
+        verified="2026-01-12T14:30:00+00:00",
+        events=[],
+    )
+    snapshot = load_live_news(short)
+    assert snapshot.ok
+    assert not live_news_covers_entry(snapshot, at, at)
+
+    complete = tmp_path / "complete.json"
+    _write_live_news(
+        complete,
+        start="2026-01-12T14:00:00+00:00",
+        end="2026-01-12T16:00:00+00:00",
+        verified="2026-01-12T14:30:00+00:00",
+        events=[
+            {
+                "time_utc": "2026-01-12T15:25:00+00:00",
+                "currency": "USD",
+                "impact": "high",
+                "name": "CPI",
+            }
+        ],
+    )
+    covered = load_live_news(complete)
+    assert covered.ok
+    assert live_news_covers_entry(covered, at, at)
+    assert live_news_blocks_entry(covered, at, at)
+
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    early = tmp_path / "early.json"
+    _write_live_news(
+        early,
+        start="2026-01-12T07:00:00+00:00",
+        end="2026-01-12T08:20:10+00:00",
+        verified="2026-01-12T07:30:00+00:00",
+        events=[],
+    )
+    blocked = _runner(
+        tmp_path / "early-run",
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        live_news_path=early,
+    ).run_once()
+    assert blocked.sent == 0
+    assert "stale_news" in blocked.skipped
+    assert terminal.mutations == []
+
+    event_path = tmp_path / "event.json"
+    _write_live_news(
+        event_path,
+        start="2026-01-12T07:00:00+00:00",
+        end="2026-01-12T09:00:00+00:00",
+        verified="2026-01-12T07:30:00+00:00",
+        events=[
+            {
+                "time_utc": (now + pd.Timedelta(minutes=25)).isoformat(),
+                "currency": "USD",
+                "impact": "high",
+                "name": "CPI",
+            }
+        ],
+    )
+    event_terminal = _ready_terminal(now, 1990.50, 1990.54)
+    event_result = _runner(
+        tmp_path / "event-run",
+        event_terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        live_news_path=event_path,
+    ).run_once()
+    assert event_result.sent == 0
+    assert "news_blackout" in event_result.skipped
+    assert event_terminal.mutations == []
+
+    flatten_at = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    closer = _ready_terminal(flatten_at, 1990.50, 1990.54)
+    closer.positions.append(_owned_position(55, sl=1989.0, tp=2000.0))
+    save_state(
+        tmp_path / "exit" / STATE_RELATIVE,
+        _owned_state(55, sl=1989.0, tp=2000.0, flatten="2026-01-12T11:00:00+00:00"),
+    )
+    closed = _runner(
+        tmp_path / "exit",
+        closer,
+        flatten_at,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        live_news_path=early,
+    ).run_once()
+    assert closed.closed == 1
+    assert closer.mutations[0]["position"] == 55
+
+
+def test_slipped_partial_fill_open_risk_uses_actual_fill(tmp_path: Path):
+    from xauusd_research.demo.preflight import read_live_spec
+    from xauusd_research.demo.sizing_live import open_risk_usd
+
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.send_mode = "partial"
+    terminal.partial_fraction = 0.5
+    terminal.partial_slip = 0.20
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 1
+    state = load_state(tmp_path / STATE_RELATIVE)
+    record = next(iter(state.reconciled.values()))
+    position = terminal.positions[0]
+    spec = read_live_spec(terminal)
+    ok, measured, reason = open_risk_usd(
+        fill_price=position.price_open,
+        volume=position.volume,
+        stop=position.sl,
+        verified_stop=record["sl"],
+        spec=spec,
+    )
+    assert ok, reason
+    expected = abs(float(position.price_open) - float(position.sl)) / spec.tick_size * spec.tick_value * float(position.volume)
+    assert measured == pytest.approx(expected)
+    assert record["open_risk_usd"] == pytest.approx(expected)
+    assert record["volume"] == pytest.approx(float(position.volume))
+    assert record["price_open"] == pytest.approx(float(position.price_open))
+    assert float(position.price_open) == pytest.approx(float(terminal.mutations[0]["price"]) + 0.20)
+
+    position.sl = 0.0
+    ticket = next(iter(state.reconciled))
+    state.reconciled[ticket]["sl"] = 0.0
+    state.attempted_signals = []
+    save_state(tmp_path / STATE_RELATIVE, state)
+    blocked = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert blocked.sent == 0
+    assert "unknown_open_risk" in blocked.skipped
+    assert len(terminal.mutations) == 1
+
+
 def test_live_news_empty_events_need_explicit_coverage(tmp_path: Path):
     from xauusd_research.demo.live_news import live_news_covers_entry, load_live_news
 

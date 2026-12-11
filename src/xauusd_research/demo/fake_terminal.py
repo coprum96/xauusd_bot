@@ -64,6 +64,7 @@ class FakeTerminal:
         self.connected = True
         self.attach_calls = 0
         self.partial_fraction = 0.5
+        self.partial_slip = 0.0
 
     def initialize(self, **kwargs: Any) -> bool:
         if "login" in kwargs or "password" in kwargs or "server" in kwargs:
@@ -163,6 +164,46 @@ class FakeTerminal:
             return _ns(retcode=10012, comment="timeout", order=0, price=0.0, deal=0)
         if self.send_mode == "placed":
             return _ns(retcode=10008, comment="placed", order=0, price=0.0, deal=0)
+        if self.send_mode == "placed_partial" and "position" in request:
+            ticket = int(request["position"])
+            order_ticket = self.next_ticket
+            self.next_ticket += 1
+            filled = 0.04
+            for pos in self.positions:
+                if int(pos.ticket) == ticket:
+                    pos.volume = round(float(pos.volume) - filled, 8)
+            self.deals.append(
+                _ns(
+                    ticket=order_ticket,
+                    order=order_ticket,
+                    position_id=ticket,
+                    magic=GOLD_MAGIC,
+                    symbol=GOLD_SYMBOL,
+                    profit=0.0,
+                    commission=0.0,
+                    swap=0.0,
+                    fee=0.0,
+                    time=int(self.tick.time or 0),
+                    entry=1,
+                    volume=filled,
+                )
+            )
+            self.orders.append(
+                _ns(
+                    ticket=order_ticket,
+                    position_id=ticket,
+                    position=ticket,
+                    symbol=GOLD_SYMBOL,
+                    magic=GOLD_MAGIC,
+                    comment="xau_v2_flat",
+                    state=3,
+                    volume_initial=float(request.get("volume", 0.0)),
+                    volume_current=0.06,
+                    time_setup=int(self.tick.time or 0),
+                    time=int(self.tick.time or 0),
+                )
+            )
+            return _ns(retcode=10008, comment="placed", order=order_ticket, price=float(request.get("price", 0.0)), deal=order_ticket, volume=filled)
         if self.send_mode == "exception":
             raise TimeoutError("order_send timed out")
         if self.send_mode == "partial" and "position" not in request:
@@ -175,7 +216,7 @@ class FakeTerminal:
                     symbol=str(request.get("symbol")),
                     magic=int(request.get("magic", GOLD_MAGIC)),
                     volume=filled,
-                    price_open=float(request.get("price", 0.0)),
+                    price_open=float(request.get("price", 0.0)) + float(self.partial_slip),
                     sl=float(request.get("sl", 0.0)),
                     tp=float(request.get("tp", 0.0)),
                     type=0 if int(request.get("type", 0)) == 0 else 1,
@@ -183,7 +224,7 @@ class FakeTerminal:
                     time=int(self.tick.time or 0),
                 )
             )
-            return _ns(retcode=10010, comment="partial", order=ticket, price=float(request.get("price", 0.0)), deal=ticket, volume=filled)
+            return _ns(retcode=10010, comment="partial", order=ticket, price=float(request.get("price", 0.0)) + float(self.partial_slip), deal=ticket, volume=filled)
         action = int(request.get("action", 0))
         if action == 6:
             ticket = int(request["position"])

@@ -87,7 +87,18 @@ def load_live_news(path: Path | None) -> LiveNewsSnapshot:
     )
 
 
-def live_news_covers_entry(snapshot: LiveNewsSnapshot, now: pd.Timestamp) -> bool:
+def _coverage_points(now: pd.Timestamp, confirm: pd.Timestamp | None) -> list[pd.Timestamp]:
+    points = [pd.Timestamp(now).tz_convert("UTC")]
+    if confirm is not None:
+        points.append(pd.Timestamp(confirm).tz_convert("UTC"))
+    return points
+
+
+def live_news_covers_entry(
+    snapshot: LiveNewsSnapshot,
+    now: pd.Timestamp,
+    confirm: pd.Timestamp | None = None,
+) -> bool:
     if not snapshot.ok or snapshot.calendar is None:
         return False
     if snapshot.coverage_start is None or snapshot.coverage_end is None or snapshot.verified_at is None:
@@ -97,7 +108,27 @@ def live_news_covers_entry(snapshot: LiveNewsSnapshot, now: pd.Timestamp) -> boo
         return False
     if stamp - snapshot.verified_at > pd.Timedelta(hours=LIVE_NEWS_MAX_AGE_HOURS):
         return False
-    defaults = ResearchDefaults()
-    start = stamp - pd.Timedelta(minutes=defaults.news_blackout_before_min)
-    end = stamp + pd.Timedelta(minutes=defaults.news_blackout_after_min)
-    return bool(snapshot.coverage_start <= start and snapshot.coverage_end >= end)
+    for point in _coverage_points(now, confirm):
+        start = point - pd.Timedelta(minutes=15)
+        end = point + pd.Timedelta(minutes=30)
+        if not (snapshot.coverage_start <= start and snapshot.coverage_end >= end):
+            return False
+    return True
+
+
+def live_news_blocks_entry(
+    snapshot: LiveNewsSnapshot,
+    now: pd.Timestamp,
+    confirm: pd.Timestamp | None = None,
+) -> bool:
+    if snapshot.calendar is None:
+        return False
+    for point in _coverage_points(now, confirm):
+        start = point - pd.Timedelta(minutes=15)
+        end = point + pd.Timedelta(minutes=30)
+        for event in snapshot.calendar.events:
+            if event.currency.upper() != "USD" or event.impact.lower() != "high":
+                continue
+            if start <= event.time_utc <= end:
+                return True
+    return False

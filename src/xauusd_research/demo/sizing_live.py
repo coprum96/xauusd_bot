@@ -36,3 +36,28 @@ def lots_for_risk(
         return False, 0.0, risk_usd, "skipped, stop too small"
     actual = lots * loss_per_lot
     return True, lots, actual, f"lots={lots}"
+
+
+def open_risk_usd(
+    *,
+    fill_price: float | None,
+    volume: float | None,
+    stop: float | None,
+    verified_stop: float | None,
+    spec: LiveSymbolSpec,
+) -> tuple[bool, float, str]:
+    if fill_price is None or volume is None or stop is None or verified_stop is None:
+        return False, 0.0, "unknown_open_risk"
+    fill = float(fill_price)
+    lots = float(volume)
+    live_stop = float(stop)
+    expected_stop = float(verified_stop)
+    if fill <= 0 or lots <= 0 or live_stop <= 0 or expected_stop <= 0:
+        return False, 0.0, "unknown_open_risk"
+    if abs(live_stop - expected_stop) > float(spec.point) + 1e-9:
+        return False, 0.0, "unknown_open_risk"
+    loss_unit = spec.tick_value if spec.tick_value_loss is None else spec.tick_value_loss
+    if spec.tick_size <= 0 or loss_unit is None or float(loss_unit) <= 0:
+        return False, 0.0, "unknown_open_risk"
+    risk = abs(fill - live_stop) / float(spec.tick_size) * float(loss_unit) * lots
+    return True, risk, ""

@@ -24,7 +24,7 @@ Required fields:
 - `verified_at_utc`: when that coverage was checked, with an explicit timezone. It must not be later than the current time, and it must be no more than 24 hours old. Coverage may be verified before the window starts.
 - `events`: USD high-impact events inside the window. Each event must use currency `USD` and impact `high`. Use an empty list when the covered days have no such events. Do not invent events.
 
-The runner reloads and validates this file on every cycle. Coverage must include the entry time minus 30 minutes through the entry time plus 15 minutes. Missing, invalid, or stale coverage blocks new entries. It does not block an ownership-verified protective exit.
+The runner reloads and validates this file on every cycle. Coverage must include 15 minutes before through 30 minutes after both the confirmation time and the entry time. Missing, invalid, or stale coverage blocks new entries. A USD high-impact event inside that window also blocks the entry. It does not block an ownership-verified protective exit.
 
 ## Entry accounting
 
