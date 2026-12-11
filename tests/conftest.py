@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from pathlib import Path
 
 import pandas as pd
@@ -28,6 +29,28 @@ def _covering_news(first: pd.Timestamp, last: pd.Timestamp) -> str:
         f"{(last + pd.Timedelta(days=1)).strftime('%Y-%m-%dT12:00:00Z')},USD,high,CPI,coverage end",
     ]
     return "\n".join(rows) + "\n"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telegram(monkeypatch: pytest.MonkeyPatch):
+    """Never load .env Telegram secrets or hit api.telegram.org during pytest."""
+    import xauusd_research.demo.telegram as tg
+
+    monkeypatch.setenv(tg.TESTING_ENV, "1")
+    monkeypatch.delenv(tg.ENV_TOKEN, raising=False)
+    monkeypatch.delenv(tg.ENV_CHAT, raising=False)
+
+    real_urlopen = urllib.request.urlopen
+
+    def _guarded_urlopen(req, *args, **kwargs):
+        url = getattr(req, "full_url", None) or getattr(req, "get_full_url", lambda: str(req))()
+        if "api.telegram.org" in str(url):
+            raise AssertionError("real HTTP call to api.telegram.org is forbidden in tests")
+        return real_urlopen(req, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _guarded_urlopen)
+    monkeypatch.setattr(tg.urllib.request, "urlopen", _guarded_urlopen)
+    yield
 
 
 @pytest.fixture()

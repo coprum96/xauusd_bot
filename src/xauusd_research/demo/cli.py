@@ -15,6 +15,7 @@ from xauusd_research.demo.preflight import run_preflight
 from xauusd_research.demo.risk_config import SCHEMA
 from xauusd_research.demo.constants import LIVE_NEWS_RELATIVE
 from xauusd_research.demo.runner import GoldDemoRunner
+from xauusd_research.demo.telegram import maybe_load_dotenv
 from xauusd_research.demo.terminal import Mt5Terminal
 
 
@@ -87,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(preflight_payload(report), indent=2))
             return 0
+        maybe_load_dotenv(root)
         live_news = args.live_news if args.live_news is not None else root / LIVE_NEWS_RELATIVE
         runner = GoldDemoRunner(
             terminal,
@@ -124,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if runner is not None:
             runner.request_stop()
+        if runner is not None:
+            close = getattr(getattr(runner, "_tg", None), "close", None)
+            if callable(close):
+                close()
         terminal.shutdown()
 
 

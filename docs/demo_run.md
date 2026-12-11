@@ -34,6 +34,12 @@ Close and SL/TP modification intents are saved before sending. PLACED, timeout, 
 
 Shutdown stays no-send unless demo orders were explicitly enabled. Even then, shutdown does not open a new entry.
 
+## Telegram alerts
+
+Entry and exit alerts use the same short Russian messages as the GBPJPY demo bot, labeled `XAUUSD DEMO`. They go to a separate private chat.
+
+Set `XAUUSD_TELEGRAM_BOT_TOKEN` and `XAUUSD_TELEGRAM_CHAT_ID` in the environment or `.env`. The chat id must be a private chat. The GBPJPY `TELEGRAM_CHAT_ID` is not used as a destination. If that GBPJPY id is present in this process and matches the gold chat id, alerts stay disabled. Missing credentials disable alerts and do not stop the runner. There is no offline preview command.
+
 ## Risk config schema
 
 Required fields, all explicit and finite. Missing values and placeholders are rejected. Defaults are not inferred. GBPJPY risk numbers are not used. The USD daily loss cap requires a USD account. Sizing uses the broker loss tick value when the terminal provides one, otherwise the verified positive tick value.

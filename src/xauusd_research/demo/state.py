@@ -25,6 +25,9 @@ class GoldDemoState:
     blocked_reason: str = ""
     booked_close_tickets: list[str] = field(default_factory=list)
     awaiting_pnl: dict[str, dict[str, Any]] = field(default_factory=dict)
+    notified_entry_tickets: list[str] = field(default_factory=list)
+    notified_close_tickets: list[str] = field(default_factory=list)
+    realized_r: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -63,6 +66,9 @@ def load_state(path: Path) -> GoldDemoState:
     if not isinstance(awaiting, dict):
         raise StateError("gold demo state awaiting_pnl is malformed")
     state.awaiting_pnl = {str(key): dict(value) for key, value in awaiting.items() if isinstance(value, dict)}
+    state.notified_entry_tickets = [str(item) for item in list(state.notified_entry_tickets or [])]
+    state.notified_close_tickets = [str(item) for item in list(state.notified_close_tickets or [])]
+    state.realized_r = float(state.realized_r or 0.0)
     return state
 
 

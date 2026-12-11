@@ -65,6 +65,13 @@ from xauusd_research.demo.live_news import (
     load_live_news,
 )
 from xauusd_research.demo.state import GoldDemoState, load_state, save_state
+from xauusd_research.demo.telegram import (
+    TelegramNotifier,
+    duration_label,
+    load_telegram_config,
+    msg_close,
+    msg_entry,
+)
 from xauusd_research.news import NewsCalendar
 from xauusd_research.research_v2.bars import complete_closed_m5
 from xauusd_research.research_v2.signals import PRIMARY_PRESETS as V2_PRESETS
@@ -135,6 +142,7 @@ class GoldDemoRunner:
         m1: pd.DataFrame | None = None,
         now_fn: Callable[[], pd.Timestamp] | None = None,
         sleeper: Callable[[float], None] | None = None,
+        notifier: Any | None = None,
     ) -> None:
         self.terminal = terminal
         self.root = Path(root)
@@ -161,6 +169,7 @@ class GoldDemoRunner:
         self.cycles_run = 0
         self._risk_blocked = False
         self._risk_loaded = False
+        self._tg = notifier if notifier is not None else TelegramNotifier(load_telegram_config())
 
     def request_stop(self) -> None:
         self._stop = True
@@ -401,7 +410,98 @@ class GoldDemoRunner:
             self.state.day = day
             self.state.trades = 0
             self.state.realized_loss_usd = 0.0
+            self.state.realized_r = 0.0
             self.state.blocked_reason = ""
+
+    def _notify(self, text: str) -> None:
+        try:
+            self._tg.notify(text)
+        except Exception:  # noqa: BLE001 - notifications must never break trading
+            pass
+
+    def _notify_entry(self, ticket: str, record: dict[str, Any], *, rr: float) -> None:
+        try:
+            if ticket in self.state.notified_entry_tickets:
+                return
+            price = float(record.get("price_open", 0.0) or 0.0)
+            sl = float(record.get("sl", 0.0) or 0.0)
+            tp = float(record.get("tp", 0.0) or 0.0)
+            risk = float(record.get("open_risk_usd", record.get("risk_usd", 0.0)) or 0.0)
+            text = msg_entry(
+                direction=str(record.get("direction", "")),
+                symbol=GOLD_SYMBOL,
+                price=price,
+                sl=sl,
+                tp=tp,
+                lot=float(record.get("volume", 0.0) or 0.0),
+                risk_usd=risk,
+                risk_r=1.0,
+                rr=float(rr),
+                when=self.now.to_pydatetime(),
+            )
+            self.state.notified_entry_tickets.append(ticket)
+            try:
+                save_state(self.state_path, self.state)
+            except Exception:  # noqa: BLE001 - a failed marker must not resend later from memory only
+                self.state.notified_entry_tickets.remove(ticket)
+                return
+            self._notify(text)
+        except Exception:  # noqa: BLE001 - notifications must never break trading
+            pass
+
+    def _notify_close(
+        self,
+        ticket: str,
+        record: dict[str, Any],
+        *,
+        pnl: float,
+        exit_price: float,
+        close_time: Any,
+        close_day: str = "",
+    ) -> None:
+        try:
+            if ticket in self.state.notified_close_tickets:
+                return
+            entry = float(record.get("price_open", 0.0) or 0.0)
+            risk = float(record.get("open_risk_usd", record.get("risk_usd", 0.0)) or 0.0)
+            r_mult = (float(pnl) / risk) if risk > 0 else 0.0
+            if not close_day or close_day == self.state.day:
+                self.state.realized_r += r_mult
+            opened_raw = record.get("opened_utc") or ""
+            duration = "0м"
+            if opened_raw:
+                start = pd.Timestamp(opened_raw)
+                end = pd.Timestamp(close_time) if close_time is not None else self.now
+                if start.tzinfo is None:
+                    start = start.tz_localize("UTC")
+                if getattr(end, "tzinfo", None) is None:
+                    end = pd.Timestamp(end).tz_localize("UTC")
+                duration = duration_label(start.to_pydatetime(), pd.Timestamp(end).to_pydatetime())
+            max_trades = self._entry_cap() or 5
+            text = ""
+            if float(pnl) != 0.0:
+                text = msg_close(
+                    win=float(pnl) > 0,
+                    r_mult=r_mult,
+                    pnl_usd=float(pnl),
+                    entry=entry,
+                    exit_price=float(exit_price),
+                    duration=duration,
+                    day_r=float(self.state.realized_r),
+                    trades_today=int(self.state.trades),
+                    max_trades=max_trades,
+                    when=self.now.to_pydatetime(),
+                )
+            self.state.notified_close_tickets.append(ticket)
+            try:
+                save_state(self.state_path, self.state)
+            except Exception:  # noqa: BLE001
+                self.state.notified_close_tickets.remove(ticket)
+                return
+            if text:
+                self._notify(text)
+        except Exception:  # noqa: BLE001 - notifications must never break trading
+            pass
 
     def _log(self, setup: V2Setup | None, event: str, reason: str) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -506,7 +606,29 @@ class GoldDemoRunner:
             if pnl < 0 and close_day == self.state.day:
                 self.state.realized_loss_usd += abs(pnl)
             self.state.booked_close_tickets.append(ticket)
+            record = dict(self.state.awaiting_pnl.get(ticket) or {})
             self.state.awaiting_pnl.pop(ticket, None)
+            exit_price = float(record.get("close_price", 0.0) or 0.0)
+            weighted = 0.0
+            weight = 0.0
+            for deal in matched:
+                if int(getattr(deal, "entry", 0) or 0) in {1, 3} and getattr(deal, "price", None) is not None:
+                    volume = float(getattr(deal, "volume", 0.0) or 0.0)
+                    if volume <= 0:
+                        volume = 1.0
+                    weighted += float(deal.price) * volume
+                    weight += volume
+            if weight > 0:
+                exit_price = weighted / weight
+            close_utc = server_epoch_to_utc(latest_exit, dst_rule=SERVER_DST_RULE)
+            self._notify_close(
+                ticket,
+                record,
+                pnl=pnl,
+                exit_price=exit_price,
+                close_time=close_utc,
+                close_day=close_day,
+            )
             self._log(None, "booked_close", f"ticket {ticket} pnl {pnl:.2f}")
 
     def _resolve_pending_close(self, positions: list[Any], pending: dict[str, Any]) -> None:
@@ -800,9 +922,17 @@ class GoldDemoRunner:
                 "flatten_utc": pending.get("flatten_utc", ""),
                 "signal_key": pending.get("signal_key", ""),
                 "risk_usd": float(pending.get("risk_usd", 0.0) or 0.0),
+                "opened_utc": self.now.isoformat(),
             }
+            adopted = self.state.reconciled[ticket]
+            entry_px = float(adopted.get("price_open", 0.0) or 0.0)
+            sl_px = float(adopted.get("sl", 0.0) or 0.0)
+            tp_px = float(adopted.get("tp", 0.0) or 0.0)
+            stop_dist = abs(entry_px - sl_px)
+            adopted_rr = (abs(tp_px - entry_px) / stop_dist) if stop_dist > 0 else 0.0
             self.state.pending = None
             self.state.trades += 1
+            self._notify_entry(ticket, adopted, rr=adopted_rr)
             self._log(None, "reconcile", f"adopted ticket {ticket} volume {float(pos.volume)}")
             return
         status = str(pending.get("status", "unknown"))
@@ -856,12 +986,28 @@ class GoldDemoRunner:
             deal = closed_matches[0]
             ticket = str(getattr(deal, "position_id", getattr(deal, "position", "")) or "")
             if ticket and ticket not in self.state.booked_close_tickets:
-                self.state.awaiting_pnl[ticket] = {
+                deal_utc = server_epoch_to_utc(getattr(deal, "time", 0), dst_rule=SERVER_DST_RULE)
+                recovered = {
                     "symbol": GOLD_SYMBOL,
                     "magic": GOLD_MAGIC,
                     "volume": float(getattr(deal, "volume", 0.0) or 0.0),
+                    "price_open": float(getattr(deal, "price", 0.0) or 0.0),
+                    "direction": pending.get("direction"),
+                    "sl": float(pending.get("sl", 0.0) or 0.0),
+                    "tp": float(pending.get("tp", 0.0) or 0.0),
+                    "preset": pending.get("preset", ""),
+                    "flatten_utc": pending.get("flatten_utc", ""),
+                    "signal_key": pending.get("signal_key", ""),
                     "risk_usd": float(pending.get("risk_usd", 0.0) or 0.0),
+                    "opened_utc": deal_utc.isoformat(),
                 }
+                self.state.awaiting_pnl[ticket] = recovered
+                entry_px = float(recovered["price_open"])
+                sl_px = float(recovered["sl"])
+                tp_px = float(recovered["tp"])
+                stop_dist = abs(entry_px - sl_px)
+                recovered_rr = (abs(tp_px - entry_px) / stop_dist) if stop_dist > 0 else 0.0
+                self._notify_entry(ticket, recovered, rr=recovered_rr)
             self.state.pending = None
             self.state.trades += 1
             self._book_awaiting()
@@ -1166,6 +1312,7 @@ class GoldDemoRunner:
             "flatten_utc": setup.flatten_utc.isoformat(),
             "signal_key": key,
             "risk_usd": float(risk_usd),
+            "opened_utc": self.now.isoformat(),
         }
         ok_risk, measured, _reason = open_risk_usd(
             fill_price=getattr(actual, "price_open", None),
@@ -1177,6 +1324,11 @@ class GoldDemoRunner:
         if ok_risk:
             self.state.reconciled[str(actual.ticket)]["open_risk_usd"] = measured
             self.state.reconciled[str(actual.ticket)]["risk_usd"] = measured
+        filled = self.state.reconciled[str(actual.ticket)]
+        fill_px = float(filled.get("price_open", 0.0) or 0.0)
+        stop_dist = abs(fill_px - float(sl_px))
+        filled_rr = (abs(float(tp_px) - fill_px) / stop_dist) if stop_dist > 0 else 0.0
+        self._notify_entry(str(actual.ticket), filled, rr=filled_rr)
         self.state.pending = None
         self.state.trades += 1
         self._log(setup, "sent", f"ticket {actual.ticket} volume {float(actual.volume)}")
@@ -1246,6 +1398,8 @@ class GoldDemoRunner:
             quote = self._quote()
             direction_long = int(fresh.type) == 0
             price = quote.bid if direction_long else quote.ask
+            record["close_price"] = float(price)
+            self.state.reconciled[ticket] = record
             request = {
                 "action": TRADE_ACTION_DEAL,
                 "symbol": GOLD_SYMBOL,
