@@ -119,9 +119,31 @@ def _spans_weekend(prev: pd.Timestamp, current: pd.Timestamp) -> bool:
     return False
 
 
-def _reject_internal_gaps(index: pd.DatetimeIndex) -> None:
+MAX_HOLIDAY_GAP = pd.Timedelta(days=4)
+
+
+def _fully_contained_days(prev: pd.Timestamp, current: pd.Timestamp) -> list[pd.Timestamp]:
+    days: list[pd.Timestamp] = []
+    cursor = prev.normalize() + pd.Timedelta(days=1)
+    end = current.normalize()
+    while cursor < end:
+        days.append(cursor)
+        cursor = cursor + pd.Timedelta(days=1)
+    return days
+
+
+def _day_has_bars(index: pd.DatetimeIndex, day: pd.Timestamp) -> bool:
+    start = day.normalize()
+    stop = start + pd.Timedelta(days=1)
+    left = int(index.searchsorted(start, side="left"))
+    right = int(index.searchsorted(stop, side="left"))
+    return right > left
+
+
+def _reject_internal_gaps(index: pd.DatetimeIndex) -> list[dict[str, str]]:
+    allowed: list[dict[str, str]] = []
     if len(index) < 2:
-        return
+        return allowed
     previous = pd.Timestamp(index[0]).tz_convert("UTC")
     for stamp in index[1:]:
         current = pd.Timestamp(stamp).tz_convert("UTC")
@@ -129,21 +151,33 @@ def _reject_internal_gaps(index: pd.DatetimeIndex) -> None:
         if delta <= pd.Timedelta(minutes=1):
             previous = current
             continue
-        weekend = _spans_weekend(previous, current)
-        if weekend and delta <= NORMAL_WEEKEND_GAP:
+        if delta <= NORMAL_DAILY_CLOSURE and previous.normalize() == current.normalize():
             previous = current
             continue
-        if (not weekend) and delta <= NORMAL_DAILY_CLOSURE:
+        if delta <= NORMAL_DAILY_CLOSURE and delta <= pd.Timedelta(hours=2):
+            # Short overnight daily break that crosses midnight.
             previous = current
             continue
-        if (not weekend) and delta <= ONE_TRADING_DAY and previous.weekday() < 5 and current.weekday() < 5:
-            # A one-day midweek closure is still within a normal market closure.
-            # Gaps larger than one trading day, and any gap of three days, are rejected.
+        contained = _fully_contained_days(previous, current)
+        empty_contained = bool(contained) and all(not _day_has_bars(index, day) for day in contained)
+        if empty_contained and delta <= MAX_HOLIDAY_GAP and previous.normalize() != current.normalize():
+            allowed.append(
+                {
+                    "start": previous.isoformat(),
+                    "end": current.isoformat(),
+                    "duration": str(delta),
+                }
+            )
             previous = current
             continue
+        if delta > MAX_HOLIDAY_GAP:
+            raise ScopedInputError(
+                f"internal gap longer than 4 days: {previous} → {current} ({delta})"
+            )
         raise ScopedInputError(
-            f"internal gap larger than a normal market closure: {previous} → {current} ({delta})"
+            f"internal gap inside a trading day: {previous} → {current} ({delta})"
         )
+    return allowed
 
 
 def _segment_clean(frame: pd.DataFrame, name: str) -> None:
@@ -282,7 +316,15 @@ def load_scoped_m1(
         )
     if last_bar >= cutoff or first_bar < expected_first:
         raise ScopedInputError("scoped span is outside the frozen bounds")
-    _reject_internal_gaps(frame.index)
+    allowed_gaps = _reject_internal_gaps(frame.index)
+    print("allowed holiday-type gaps:")
+    if not allowed_gaps:
+        print("  (none)")
+    for gap in allowed_gaps:
+        print(f"  {gap['start']} → {gap['end']} duration={gap['duration']}")
+        print(
+            f"warning: allowed holiday-type gap {gap['start']} → {gap['end']} duration={gap['duration']}"
+        )
 
     return ScopedLoad(
         frame=frame,

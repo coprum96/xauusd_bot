@@ -867,6 +867,60 @@ def test_loader_rejects_validation_end_beyond_one_trading_day(tmp_path: Path):
         load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
 
 
+def test_loader_allows_christmas_type_gap_with_warning(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    gap_start = pd.Timestamp("2026-02-24 20:45", tz="UTC")
+    gap_end = pd.Timestamp("2026-02-26 01:01", tz="UTC")
+    stamps = [ts for ts in stamps if ts <= gap_start or ts >= gap_end]
+    path = tmp_path / "christmas_gap.csv"
+    _server_csv(path, stamps)
+    loaded = load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    assert loaded.first_bar == first
+    out = capsys.readouterr().out
+    assert "allowed holiday-type gaps:" in out
+    assert gap_start.isoformat() in out
+    assert gap_end.isoformat() in out
+    assert "duration=" in out
+    assert "warning: allowed holiday-type gap" in out
+
+
+def test_loader_rejects_half_trading_day_gap(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    gap_start = pd.Timestamp("2026-03-03 10:00", tz="UTC")
+    gap_end = pd.Timestamp("2026-03-03 16:00", tz="UTC")
+    stamps = [ts for ts in stamps if not (gap_start <= ts < gap_end)]
+    path = tmp_path / "half_day_gap.csv"
+    _server_csv(path, stamps)
+    with pytest.raises(ScopedInputError, match="trading day|gap"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
+def test_loader_rejects_five_day_gap(tmp_path: Path):
+    spec = tmp_path / "spec.json"
+    bounds = tmp_path / "bounds.json"
+    _write_spec(spec)
+    first = pd.Timestamp("2026-01-12 10:17", tz="UTC")
+    _bounds(bounds, first, pd.Timestamp("2026-01-12 10:20", tz="UTC"))
+    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    gap_start = pd.Timestamp("2026-03-02 00:00", tz="UTC")
+    gap_end = gap_start + pd.Timedelta(days=5)
+    stamps = [ts for ts in stamps if not (gap_start <= ts < gap_end)]
+    path = tmp_path / "five_day_gap.csv"
+    _server_csv(path, stamps)
+    with pytest.raises(ScopedInputError, match="4 days|gap"):
+        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+
+
 def test_loader_rejects_internal_gap_larger_than_market_closure(tmp_path: Path):
     spec = tmp_path / "spec.json"
     bounds = tmp_path / "bounds.json"
