@@ -31,6 +31,7 @@ class FakeTerminal:
             equity=10000.0,
             margin_mode=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
             company="Pepperstone",
+            currency="USD",
         )
         self.symbol = _ns(
             name=GOLD_SYMBOL,
@@ -43,6 +44,8 @@ class FakeTerminal:
             volume_step=0.01,
             volume_max=50.0,
             trade_stops_level=0.0,
+            filling_mode=1,
+            trade_exemode=1,
         )
         self.tick = _ns(bid=2000.0, ask=2000.30, time=0, last=2000.0)
         self.rates: list[dict[str, Any]] = []
@@ -56,6 +59,11 @@ class FakeTerminal:
         self.send_mode = "success"
         self.send_result: Any = None
         self.initialized = False
+        self.checks: list[dict[str, Any]] = []
+        self.check_mode = "ok"
+        self.connected = True
+        self.attach_calls = 0
+        self.partial_fraction = 0.5
 
     def initialize(self, **kwargs: Any) -> bool:
         if "login" in kwargs or "password" in kwargs or "server" in kwargs:
@@ -67,7 +75,14 @@ class FakeTerminal:
         self.login_calls += 1
         return True
 
+    def attach(self) -> None:
+        self.attach_calls += 1
+        self.connected = True
+        self.initialized = True
+
     def account_info(self) -> Any:
+        if not self.connected:
+            return None
         return self.account
 
     def symbol_info(self, symbol: str) -> Any:
@@ -87,10 +102,13 @@ class FakeTerminal:
             return None
         return list(self.rates[-count:])
 
-    def positions_get(self, symbol: str | None = None) -> Any:
+    def positions_get(self, symbol: str | None = None, ticket: int | None = None) -> Any:
+        rows = list(self.positions)
+        if ticket is not None:
+            rows = [pos for pos in rows if int(pos.ticket) == int(ticket)]
         if symbol is None:
-            return list(self.positions)
-        return [pos for pos in self.positions if pos.symbol == symbol]
+            return rows
+        return [pos for pos in rows if pos.symbol == symbol]
 
     def orders_get(self, symbol: str | None = None) -> Any:
         if symbol is None:
@@ -98,7 +116,26 @@ class FakeTerminal:
         return [order for order in self.orders if order.symbol == symbol]
 
     def history_deals_get(self, *args: Any, **kwargs: Any) -> Any:
-        return list(self.deals)
+        if not args and not kwargs:
+            return None
+        rows = list(self.deals)
+        if "position" in kwargs:
+            want = int(kwargs["position"])
+            rows = [
+                deal
+                for deal in rows
+                if int(getattr(deal, "position_id", getattr(deal, "position", 0)) or 0) == want
+            ]
+        if "ticket" in kwargs:
+            want = int(kwargs["ticket"])
+            rows = [deal for deal in rows if int(getattr(deal, "ticket", 0) or 0) == want]
+        return rows
+
+    def order_check(self, request: dict[str, Any]) -> Any:
+        self.checks.append(dict(request))
+        if self.check_mode == "fail":
+            return _ns(retcode=10016, comment="invalid request")
+        return _ns(retcode=0, comment="done")
 
     def order_send(self, request: dict[str, Any]) -> Any:
         self.mutations.append(dict(request))
@@ -110,6 +147,25 @@ class FakeTerminal:
             return _ns(retcode=10012, comment="timeout", order=0, price=0.0, deal=0)
         if self.send_mode == "exception":
             raise TimeoutError("order_send timed out")
+        if self.send_mode == "partial" and "position" not in request:
+            ticket = self.next_ticket
+            self.next_ticket += 1
+            filled = float(request.get("volume", 0.0)) * float(self.partial_fraction)
+            self.positions.append(
+                _ns(
+                    ticket=ticket,
+                    symbol=str(request.get("symbol")),
+                    magic=int(request.get("magic", GOLD_MAGIC)),
+                    volume=filled,
+                    price_open=float(request.get("price", 0.0)),
+                    sl=float(request.get("sl", 0.0)),
+                    tp=float(request.get("tp", 0.0)),
+                    type=0 if int(request.get("type", 0)) == 0 else 1,
+                    comment=str(request.get("comment", "")),
+                    time=int(self.tick.time or 0),
+                )
+            )
+            return _ns(retcode=10010, comment="partial", order=ticket, price=float(request.get("price", 0.0)), deal=ticket, volume=filled)
         action = int(request.get("action", 0))
         if action == 6:
             ticket = int(request["position"])

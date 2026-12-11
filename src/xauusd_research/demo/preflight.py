@@ -38,6 +38,9 @@ class LiveSymbolSpec:
     volume_step: float
     volume_max: float
     stops_level: float
+    filling_mode: int | None = None
+    trade_exemode: int | None = None
+    tick_value_loss: float | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,14 @@ def read_live_spec(terminal: Any, symbol: str = GOLD_SYMBOL) -> LiveSymbolSpec:
         raise PreflightError("symbol spec tick size or contract size is missing")
     if values["volume_min"] <= 0 or values["volume_step"] <= 0:
         raise PreflightError("symbol spec volume limits are missing")
+    if values["trade_tick_value"] <= 0 or values["trade_tick_value"] != values["trade_tick_value"]:
+        raise PreflightError("broker tick value is missing")
+    loss_raw = _get(info, "trade_tick_value_loss")
+    tick_value_loss = None
+    if loss_raw is not None:
+        tick_value_loss = float(loss_raw)
+        if tick_value_loss <= 0 or tick_value_loss != tick_value_loss or tick_value_loss == float("inf"):
+            raise PreflightError("broker loss tick value is missing or invalid")
     return LiveSymbolSpec(
         name=str(_get(info, "name")),
         digits=int(values["digits"]),
@@ -94,6 +105,9 @@ def read_live_spec(terminal: Any, symbol: str = GOLD_SYMBOL) -> LiveSymbolSpec:
         volume_step=values["volume_step"],
         volume_max=values["volume_max"],
         stops_level=values["trade_stops_level"],
+        filling_mode=None if _get(info, "filling_mode") is None else int(_get(info, "filling_mode")),
+        trade_exemode=None if _get(info, "trade_exemode") is None else int(_get(info, "trade_exemode")),
+        tick_value_loss=tick_value_loss,
     )
 
 

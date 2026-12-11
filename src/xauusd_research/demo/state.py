@@ -23,6 +23,8 @@ class GoldDemoState:
     reconciled: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending: dict[str, Any] | None = None
     blocked_reason: str = ""
+    booked_close_tickets: list[str] = field(default_factory=list)
+    awaiting_pnl: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -56,6 +58,11 @@ def load_state(path: Path) -> GoldDemoState:
         reconciled[str(key)] = dict(value)
     state.attempted_signals = list(state.attempted_signals)
     state.reconciled = reconciled
+    state.booked_close_tickets = [str(item) for item in list(state.booked_close_tickets or [])]
+    awaiting = state.awaiting_pnl or {}
+    if not isinstance(awaiting, dict):
+        raise StateError("gold demo state awaiting_pnl is malformed")
+    state.awaiting_pnl = {str(key): dict(value) for key, value in awaiting.items() if isinstance(value, dict)}
     return state
 
 

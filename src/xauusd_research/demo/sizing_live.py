@@ -22,10 +22,13 @@ def lots_for_risk(
     risk_pct: float,
     spec: LiveSymbolSpec,
 ) -> tuple[bool, float, float, str]:
-    if stop_distance <= 0 or balance <= 0 or spec.contract_size <= 0:
+    if stop_distance <= 0 or balance <= 0 or spec.tick_size <= 0 or spec.tick_value <= 0:
         return False, 0.0, 0.0, "invalid sizing inputs"
     risk_usd = balance * risk_pct / 100.0
-    loss_per_lot = stop_distance * spec.contract_size
+    loss_unit = spec.tick_value if spec.tick_value_loss is None else spec.tick_value_loss
+    if loss_unit <= 0:
+        return False, 0.0, 0.0, "invalid sizing inputs"
+    loss_per_lot = (stop_distance / spec.tick_size) * loss_unit
     raw = risk_usd / loss_per_lot
     lots = _round_down(raw, spec.volume_step)
     lots = min(lots, spec.volume_max)

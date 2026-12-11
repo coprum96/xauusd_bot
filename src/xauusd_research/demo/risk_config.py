@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ SCHEMA = {
         "max_daily_loss_usd": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "Maximum realized gold loss in account currency for the Israel day.",
+            "description": "Maximum realized gold loss in USD for the Israel day. Requires a USD account.",
         },
         "max_trades_per_day": {
             "type": "integer",
@@ -72,7 +73,7 @@ def _positive_number(name: str, value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RiskConfigError(f"{name} must be a number")
     number = float(value)
-    if number != number or number <= 0 or number == float("inf"):
+    if not math.isfinite(number) or number <= 0:
         raise RiskConfigError(f"{name} must be a positive finite number")
     return number
 

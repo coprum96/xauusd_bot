@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 from xauusd_research.demo.constants import GOLD_SYMBOL
@@ -63,7 +64,9 @@ class Mt5Terminal:
     def copy_rates_from_pos(self, symbol: str, timeframe: int, start: int, count: int) -> Any:
         return self.mt5.copy_rates_from_pos(symbol, timeframe, start, count)
 
-    def positions_get(self, symbol: str | None = None) -> Any:
+    def positions_get(self, symbol: str | None = None, ticket: int | None = None) -> Any:
+        if ticket is not None:
+            return self.mt5.positions_get(ticket=int(ticket))
         if symbol is None:
             return self.mt5.positions_get()
         return self.mt5.positions_get(symbol=symbol)
@@ -75,6 +78,13 @@ class Mt5Terminal:
 
     def history_deals_get(self, *args: Any, **kwargs: Any) -> Any:
         return self.mt5.history_deals_get(*args, **kwargs)
+
+    def order_check(self, request: dict[str, Any]) -> Any:
+        checker = getattr(self.mt5, "order_check", None)
+        if not callable(checker):
+            return SimpleNamespace(retcode=0, unsupported=True)
+        payload = {key: value for key, value in request.items() if key != "action_name"}
+        return checker(payload)
 
     def order_send(self, request: dict[str, Any]) -> Any:
         if str(request.get("symbol", "")) != GOLD_SYMBOL:

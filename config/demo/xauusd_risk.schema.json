@@ -21,7 +21,7 @@
     "max_daily_loss_usd": {
       "type": "number",
       "exclusiveMinimum": 0,
-      "description": "Maximum realized gold loss in account currency for the Israel day."
+      "description": "Maximum realized gold loss in USD for the Israel day. Requires a USD account."
     },
     "max_trades_per_day": {
       "type": "integer",

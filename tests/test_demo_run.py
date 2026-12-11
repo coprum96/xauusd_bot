@@ -24,7 +24,11 @@ from xauusd_research.demo.fake_terminal import FakeTerminal
 from xauusd_research.demo.guards import assert_magic_available, owned_positions
 from xauusd_research.demo.preflight import run_preflight
 from xauusd_research.demo.risk_config import load_risk_config, parse_risk_config
-from xauusd_research.demo.runner import GoldDemoRunner
+from xauusd_research.demo.cli import preflight_payload
+from xauusd_research.demo.filling import ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN, allowed_filling
+from xauusd_research.demo.preflight import LiveSymbolSpec, read_live_spec
+from xauusd_research.demo.runner import GoldDemoRunner, select_presets
+from xauusd_research.demo.state import load_state
 from xauusd_research.demo.state import GoldDemoState, save_state
 from xauusd_research.news import NewsCalendar, NewsEvent
 from xauusd_research.research_v2.bars import complete_closed_m5
@@ -141,6 +145,15 @@ def _risk_file(tmp_path: Path, **overrides) -> Path:
     return path
 
 
+def _covering_news(now: pd.Timestamp) -> NewsCalendar:
+    return NewsCalendar(
+        events=[
+            NewsEvent(time_utc=now - pd.Timedelta(days=20), currency="EUR", impact="low", name="cover-start"),
+            NewsEvent(time_utc=now + pd.Timedelta(days=20), currency="EUR", impact="low", name="cover-end"),
+        ]
+    )
+
+
 def _runner(tmp_path: Path, terminal: FakeTerminal, now: pd.Timestamp, m1: pd.DataFrame, **kwargs) -> GoldDemoRunner:
     return GoldDemoRunner(
         terminal,
@@ -148,7 +161,7 @@ def _runner(tmp_path: Path, terminal: FakeTerminal, now: pd.Timestamp, m1: pd.Da
         now=now,
         max_quote_age_seconds=kwargs.pop("max_quote_age_seconds", 15),
         m1=m1,
-        news=kwargs.pop("news", NewsCalendar(events=[])),
+        news=kwargs.pop("news", _covering_news(now)),
         **kwargs,
     )
 
@@ -387,7 +400,11 @@ def test_news_blackout_blocks_entry(tmp_path: Path):
     now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
     terminal = _ready_terminal(now, 1990.50, 1990.54)
     news = NewsCalendar(
-        events=[NewsEvent(time_utc=now, currency="USD", impact="high", name="CPI")],
+        events=[
+            NewsEvent(time_utc=now - pd.Timedelta(days=2), currency="EUR", impact="low", name="cover-start"),
+            NewsEvent(time_utc=now, currency="USD", impact="high", name="CPI"),
+            NewsEvent(time_utc=now + pd.Timedelta(days=2), currency="EUR", impact="low", name="cover-end"),
+        ],
     )
     result = _runner(
         tmp_path,
@@ -750,3 +767,863 @@ def test_placeholder_risk_rejected_when_orders_enabled(tmp_path: Path):
     with pytest.raises(RiskConfigError):
         runner.run_once()
     assert terminal.mutations == []
+
+
+def test_preflight_payload_omits_login():
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    report = run_preflight(terminal, now=now, max_quote_age_seconds=15)
+    payload = preflight_payload(report)
+    assert "login" not in payload
+    assert "1001" not in json.dumps(payload)
+    assert payload["orders_sent"] == 0
+
+
+def test_select_presets_priority_is_london_then_ny():
+    assert select_presets(["ny_compressed_orb_retest", "london_sweep_reclaim"]) == [
+        "london_sweep_reclaim",
+        "ny_compressed_orb_retest",
+    ]
+    assert select_presets(["both"]) == ["london_sweep_reclaim", "ny_compressed_orb_retest"]
+    assert select_presets("ny_compressed_orb_retest") == ["ny_compressed_orb_retest"]
+
+
+def test_once_runs_one_cycle_and_continuous_holds_lock(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    runner = _runner(tmp_path, terminal, now, london_long_frame(), preset="london_sweep_reclaim")
+    runner.run(once=True, max_cycles=5)
+    assert runner.cycles_run == 1
+
+    seen = []
+
+    def sleeper(_seconds: float) -> None:
+        seen.append((tmp_path / "cont" / LOCK_RELATIVE).is_file())
+
+    continuous = _runner(
+        tmp_path / "cont",
+        _ready_terminal(now, 1990.50, 1990.54),
+        now,
+        london_long_frame(),
+        preset=["london_sweep_reclaim", "ny_compressed_orb_retest"],
+        now_fn=lambda: now,
+        sleeper=sleeper,
+    )
+    continuous.run(once=False, max_cycles=3)
+    assert continuous.cycles_run == 3
+    assert seen == [True, True]
+    assert not (tmp_path / "cont" / LOCK_RELATIVE).exists()
+
+
+def test_continuous_manages_exit_on_later_cycle(tmp_path: Path):
+    start = pd.Timestamp("2026-01-12 10:30:00", tz="UTC")
+    later = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(start, 1990.50, 1990.54)
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    stamps = iter([start, later, later])
+
+    def now_fn():
+        current = next(stamps, later)
+        terminal.tick.time = _epoch_for(current)
+        return current
+
+    runner = _runner(
+        tmp_path,
+        terminal,
+        start,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=now_fn,
+        sleeper=lambda _seconds: None,
+    )
+    runner.run(once=False, max_cycles=2)
+    assert any(item.get("position") == 55 for item in terminal.mutations)
+    assert terminal.mutations[0]["type_filling"] in {ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN}
+
+
+def test_shared_trade_cap_blocks_second_preset_entry(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    save_state(tmp_path / STATE_RELATIVE, GoldDemoState(day="2026-01-12", trades=1))
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset=["both"],
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path, max_trades_per_day=1),
+    ).run_once()
+    assert result.sent == 0
+    assert "max_trades" in result.skipped
+    assert terminal.mutations == []
+
+
+def test_shared_exposure_blocks_another_entry(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset=["both"],
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path, max_concurrent_exposure_lots=0.10),
+    ).run_once()
+    assert result.sent == 0
+    assert "one_position_at_a_time" in result.skipped
+
+
+def test_login_change_blocks_mutation(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    runner.run_once()
+    assert len(terminal.mutations) == 1
+    terminal.account.login = 2002
+    terminal.mutations.clear()
+    with pytest.raises(GuardError, match="account changed"):
+        runner.run_once()
+    assert terminal.mutations == []
+
+
+def test_refetch_missing_ticket_blocks_close(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    original = terminal.positions_get
+    calls = {"n": 0}
+
+    def wrapped(symbol=None, ticket=None):
+        rows = original(symbol=symbol, ticket=ticket)
+        if ticket is not None:
+            calls["n"] += 1
+            if calls["n"] >= 1:
+                return []
+        return rows
+
+    terminal.positions_get = wrapped
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    with pytest.raises(OwnershipError, match="ticket"):
+        runner.run_once()
+    assert terminal.mutations == []
+
+
+def test_fill_policy_follows_symbol_capabilities():
+    base = dict(
+        name="XAUUSD",
+        digits=2,
+        point=0.01,
+        tick_size=0.01,
+        tick_value=1.0,
+        contract_size=100.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        volume_max=50.0,
+        stops_level=0.0,
+    )
+    assert allowed_filling(LiveSymbolSpec(**base, filling_mode=1, trade_exemode=1)) == ORDER_FILLING_FOK
+    assert allowed_filling(LiveSymbolSpec(**base, filling_mode=2, trade_exemode=0)) == ORDER_FILLING_IOC
+    assert allowed_filling(LiveSymbolSpec(**base, filling_mode=1, trade_exemode=2)) == ORDER_FILLING_FOK
+    assert allowed_filling(LiveSymbolSpec(**base, filling_mode=2, trade_exemode=2)) == ORDER_FILLING_IOC
+    assert allowed_filling(LiveSymbolSpec(**base, filling_mode=0, trade_exemode=3)) == ORDER_FILLING_RETURN
+    with pytest.raises(PreflightError):
+        allowed_filling(LiveSymbolSpec(**base, filling_mode=0, trade_exemode=2))
+    with pytest.raises(PreflightError):
+        allowed_filling(LiveSymbolSpec(**base, filling_mode=None, trade_exemode=1))
+    with pytest.raises(PreflightError):
+        allowed_filling(LiveSymbolSpec(**base, filling_mode=0, trade_exemode=1))
+
+
+def test_entry_uses_allowed_filling_and_order_check(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.symbol.filling_mode = 2
+    terminal.symbol.trade_exemode = 0
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 1
+    assert terminal.checks
+    assert terminal.checks[0]["type_filling"] == ORDER_FILLING_IOC
+    assert terminal.mutations[0]["type_filling"] == ORDER_FILLING_IOC
+    assert terminal.checks[0]["price"] == terminal.mutations[0]["price"]
+    assert terminal.checks[0]["volume"] == terminal.mutations[0]["volume"]
+
+    blocked = _ready_terminal(now, 1990.50, 1990.54)
+    blocked.check_mode = "fail"
+    failed = _runner(
+        tmp_path / "check",
+        blocked,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    rejected = failed.run_once()
+    assert rejected.sent == 0
+    assert "order_check_rejected" in rejected.skipped
+    assert blocked.mutations == []
+
+
+def test_changed_quote_fails_closed(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    original = terminal.symbol_info_tick
+    reads = {"n": 0}
+
+    def changing(symbol):
+        tick = original(symbol)
+        reads["n"] += 1
+        if reads["n"] >= 3:
+            tick.bid = float(tick.bid) + 1.0
+            tick.ask = float(tick.ask) + 1.0
+        return tick
+
+    terminal.symbol_info_tick = changing
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 0
+    assert "quote_changed" in result.skipped
+    assert terminal.mutations == []
+
+
+def test_prices_snap_to_tick_grid(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.503, 1990.547)
+    terminal.symbol.trade_tick_size = 0.01
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 1
+    request = terminal.mutations[0]
+    for key in ("price", "sl", "tp"):
+        steps = round(float(request[key]) / 0.01)
+        assert abs(float(request[key]) - steps * 0.01) < 1e-9
+    lots = float(request["volume"])
+    assert abs(lots / 0.01 - round(lots / 0.01)) < 1e-8
+
+
+def test_stale_news_blocks_entry_but_not_protective_exit(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    stale = NewsCalendar(
+        events=[NewsEvent(time_utc=now - pd.Timedelta(days=3), currency="EUR", impact="low", name="old")]
+    )
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        news=stale,
+    ).run_once()
+    assert result.sent == 0
+    assert "stale_news" in result.skipped
+    assert terminal.mutations == []
+
+    flatten_at = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    closer = _ready_terminal(flatten_at, 1990.50, 1990.54)
+    closer.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=closer.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / "exit" / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    closed = _runner(
+        tmp_path / "exit",
+        closer,
+        flatten_at,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        news=stale,
+    ).run_once()
+    assert closed.closed == 1
+    assert closer.mutations[0]["position"] == 55
+    assert "type_filling" in closer.mutations[0]
+
+
+def test_kill_switch_does_not_block_protective_exit(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    path = tmp_path / KILL_SWITCH_RELATIVE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("stop\n", encoding="utf-8")
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.closed == 1
+    assert terminal.mutations[0]["position"] == 55
+
+
+def test_non_usd_account_blocks_new_entry(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.account.currency = "EUR"
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 0
+    assert "non_usd_account" in result.skipped
+    assert terminal.mutations == []
+
+
+def test_actual_usd_loss_books_fees_once_across_restart(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    runner.run_once()
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert "55" in state.awaiting_pnl
+    assert state.realized_loss_usd == 0.0
+    terminal.deals.append(
+        SimpleNamespace(
+            position_id=55,
+            magic=GOLD_MAGIC,
+            symbol="XAUUSD",
+            profit=0.0,
+            commission=-0.5,
+            swap=0.0,
+            fee=0.0,
+            time=_epoch_for(now),
+            entry=0,
+            volume=0.10,
+        )
+    )
+    terminal.deals.append(
+        SimpleNamespace(
+            position_id=55,
+            magic=0,
+            symbol="XAUUSD",
+            profit=-10.0,
+            commission=-1.0,
+            swap=-0.5,
+            fee=-0.25,
+            time=_epoch_for(now),
+            entry=1,
+            volume=0.10,
+        )
+    )
+    runner.run_once()
+    booked = load_state(tmp_path / STATE_RELATIVE)
+    assert booked.realized_loss_usd == pytest.approx(12.25)
+    assert "55" in booked.booked_close_tickets
+    assert "55" not in booked.awaiting_pnl
+
+    restarted = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    restarted.run_once()
+    again = load_state(tmp_path / STATE_RELATIVE)
+    assert again.realized_loss_usd == pytest.approx(12.25)
+    assert again.booked_close_tickets.count("55") == 1
+
+
+def test_day_rollover_books_prior_close_once(tmp_path: Path):
+    close_time = pd.Timestamp("2026-01-12 21:30:00", tz="UTC")
+    next_day = pd.Timestamp("2026-01-12 22:30:00", tz="UTC")
+    terminal = _ready_terminal(next_day, 1990.50, 1990.54)
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            realized_loss_usd=4.0,
+            awaiting_pnl={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                }
+            },
+        ),
+    )
+    terminal.deals.append(
+        SimpleNamespace(
+            position_id=55,
+            magic=GOLD_MAGIC,
+            symbol="XAUUSD",
+            profit=0.0,
+            commission=0.0,
+            swap=0.0,
+            fee=0.0,
+            time=_epoch_for(close_time),
+            entry=0,
+            volume=0.10,
+        )
+    )
+    terminal.deals.append(
+        SimpleNamespace(
+            position_id=55,
+            magic=GOLD_MAGIC,
+            symbol="XAUUSD",
+            profit=-3.0,
+            commission=-0.4,
+            swap=-0.1,
+            fee=0.0,
+            time=_epoch_for(close_time),
+            entry=1,
+            volume=0.10,
+        )
+    )
+    _runner(
+        tmp_path,
+        terminal,
+        next_day,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+    ).run_once()
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert state.day == "2026-01-13"
+    assert "55" in state.booked_close_tickets
+    assert state.realized_loss_usd == pytest.approx(0.0)
+    _runner(
+        tmp_path,
+        terminal,
+        next_day,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+    ).run_once()
+    again = load_state(tmp_path / STATE_RELATIVE)
+    assert again.booked_close_tickets.count("55") == 1
+    assert again.realized_loss_usd == pytest.approx(0.0)
+
+
+def test_partial_fill_records_actual_volume(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.send_mode = "partial"
+    terminal.partial_fraction = 0.5
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 1
+    state = load_state(tmp_path / STATE_RELATIVE)
+    assert len(state.reconciled) == 1
+    recorded = next(iter(state.reconciled.values()))
+    assert recorded["volume"] == pytest.approx(float(terminal.positions[0].volume))
+    assert recorded["volume"] < float(terminal.mutations[0]["volume"])
+
+
+def test_restart_does_not_duplicate_filled_signal(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    first = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    assert first.run_once().sent == 1
+    assert len(terminal.mutations) == 1
+    restarted = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    )
+    restarted.run_once()
+    assert len(terminal.mutations) == 1
+
+
+def test_default_no_send_on_continuous_run(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="both",
+        now_fn=lambda: now,
+        sleeper=lambda _seconds: None,
+    )
+    result = runner.run(once=False, max_cycles=2)
+    assert result.sent == 0
+    assert terminal.mutations == []
+    assert runner.cycles_run == 2
+
+
+def test_reconnect_after_disconnect(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.connected = False
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        now_fn=lambda: now,
+        sleeper=lambda _seconds: None,
+    )
+    runner.run(once=True)
+    assert terminal.attach_calls >= 1
+    assert terminal.connected is True
+    assert terminal.mutations == []
+
+
+def test_missed_signal_is_not_acted_on(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:07:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 0
+    assert "missed_signal" in result.skipped
+    assert terminal.mutations == []
+
+
+def test_shutdown_manages_due_exit_and_logs(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 11:00:00", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.positions.append(
+        SimpleNamespace(
+            ticket=55,
+            symbol="XAUUSD",
+            magic=GOLD_MAGIC,
+            volume=0.10,
+            price_open=1990.5,
+            sl=1989.0,
+            tp=2000.0,
+            type=0,
+            comment="xau_v2_demo",
+            time=terminal.tick.time,
+        )
+    )
+    save_state(
+        tmp_path / STATE_RELATIVE,
+        GoldDemoState(
+            day="2026-01-12",
+            reconciled={
+                "55": {
+                    "symbol": "XAUUSD",
+                    "magic": GOLD_MAGIC,
+                    "volume": 0.10,
+                    "direction": "long",
+                    "sl": 1989.0,
+                    "tp": 2000.0,
+                    "flatten_utc": "2026-01-12T11:00:00+00:00",
+                }
+            },
+        ),
+    )
+    runner = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+        now_fn=lambda: now,
+    )
+    runner.run(once=True)
+    log = (tmp_path / LOG_RELATIVE).read_text(encoding="utf-8")
+    assert "shutdown" in log
+    assert any(item.get("position") == 55 for item in terminal.mutations)
+
+
+def test_market_execution_entry_uses_symbol_filling(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    terminal.symbol.trade_exemode = 2
+    terminal.symbol.filling_mode = 1
+    result = _runner(
+        tmp_path,
+        terminal,
+        now,
+        london_long_frame(),
+        preset="london_sweep_reclaim",
+        enable_demo_orders=True,
+        risk_config_path=_risk_file(tmp_path),
+    ).run_once()
+    assert result.sent == 1
+    assert terminal.mutations[0]["type_filling"] == ORDER_FILLING_FOK
+    assert terminal.mutations[0]["type_filling"] != ORDER_FILLING_RETURN
+
+
+def test_loss_tick_value_is_used_when_present(tmp_path: Path):
+    now = pd.Timestamp("2026-01-12 08:05:10", tz="UTC")
+    terminal = _ready_terminal(now, 1990.50, 1990.54)
+    spec = read_live_spec(terminal)
+    assert spec.tick_value == 1.0
+    terminal.symbol.trade_tick_value_loss = 0
+    with pytest.raises(PreflightError, match="loss tick"):
+        read_live_spec(terminal)
+
+
+def test_infinite_risk_limit_is_rejected():
+    with pytest.raises(RiskConfigError, match="finite"):
+        parse_risk_config(
+            {
+                "risk_per_trade_pct": 0.25,
+                "max_concurrent_exposure_lots": 1.0,
+                "max_daily_loss_usd": float("inf"),
+                "max_trades_per_day": 2,
+            }
+        )

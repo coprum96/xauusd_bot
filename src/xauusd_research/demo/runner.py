@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 
-from xauusd_research.config import COST_SCENARIOS, ResearchDefaults
+from xauusd_research.config import ResearchDefaults
 from xauusd_research.costs import expanding_typical_spread, typical_spread_at
-from xauusd_research.demo.clock import require_aware_utc
+from xauusd_research.demo.clock import require_aware_utc, server_epoch_to_utc
 from xauusd_research.demo.constants import (
     GOLD_COMMENT,
     GOLD_MAGIC,
@@ -20,29 +21,34 @@ from xauusd_research.demo.constants import (
     LOCK_RELATIVE,
     LOG_RELATIVE,
     PRIMARY_PRESETS,
+    SERVER_DST_RULE,
     STATE_RELATIVE,
     SUCCESS_RETCODES,
+    TRADE_RETCODE_DONE,
+    TRADE_RETCODE_DONE_PARTIAL,
     UNKNOWN_RETCODES,
 )
 from xauusd_research.demo.errors import (
-    DemoError,
+    ClockError,
     GuardError,
     OwnershipError,
     PreflightError,
     QuoteError,
     RiskConfigError,
 )
+from xauusd_research.demo.filling import allowed_filling, check_request, snap_price
 from xauusd_research.demo.guards import (
     assert_demo_account,
     assert_exact_symbol,
     assert_magic_available,
     assert_manageable,
     assert_request_symbol,
+    is_netting,
     owned_positions,
     position_ticket,
 )
 from xauusd_research.demo.lock import GoldProcessLock
-from xauusd_research.demo.preflight import LiveSymbolSpec, read_fresh_quote, run_preflight
+from xauusd_research.demo.preflight import LiveSymbolSpec, read_fresh_quote, read_live_spec, run_preflight
 from xauusd_research.demo.risk_config import GoldRiskConfig, load_risk_config
 from xauusd_research.demo.sizing_live import lots_for_risk
 from xauusd_research.demo.state import GoldDemoState, load_state, save_state
@@ -57,6 +63,7 @@ TRADE_ACTION_DEAL = 1
 TRADE_ACTION_SLTP = 6
 ORDER_TYPE_BUY = 0
 ORDER_TYPE_SELL = 1
+POLL_INTERVAL_SECONDS = 1.0
 
 
 @dataclass
@@ -66,7 +73,37 @@ class CycleResult:
     closed: int
     modified: int
     skipped: list[str]
-    notes: list[str]
+    notes: list[str] = field(default_factory=list)
+
+
+def news_covers_entry(news: NewsCalendar | None, now: pd.Timestamp) -> bool:
+    if news is None or news.coverage_warning or not news.events:
+        return False
+    defaults = ResearchDefaults()
+    first = news.events[0].time_utc
+    last = news.events[-1].time_utc
+    stamp = pd.Timestamp(now).tz_convert("UTC")
+    start = stamp - pd.Timedelta(minutes=defaults.news_blackout_before_min)
+    end = stamp + pd.Timedelta(minutes=defaults.news_blackout_after_min)
+    return bool(first <= start and last >= end)
+
+
+def select_presets(selection: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if selection is None:
+        raise PreflightError("preset selection is required")
+    if isinstance(selection, str):
+        names = [selection]
+    else:
+        names = list(selection)
+    if not names:
+        raise PreflightError("preset selection is required")
+    if "both" in names:
+        names = list(PRIMARY_PRESETS)
+    unknown = [name for name in names if name not in PRIMARY_PRESETS]
+    if unknown:
+        raise PreflightError(f"unknown gold preset {unknown[0]}")
+    chosen = set(names)
+    return [name for name in PRIMARY_PRESETS if name in chosen]
 
 
 class GoldDemoRunner:
@@ -77,15 +114,19 @@ class GoldDemoRunner:
         root: Path,
         now: pd.Timestamp,
         max_quote_age_seconds: float | None,
-        preset: str | None = None,
+        preset: str | list[str] | tuple[str, ...] | None = None,
         enable_demo_orders: bool = False,
         risk_config_path: Path | None = None,
         news: NewsCalendar | None = None,
         m1: pd.DataFrame | None = None,
+        now_fn: Callable[[], pd.Timestamp] | None = None,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         self.terminal = terminal
         self.root = Path(root)
         self.now = require_aware_utc(now)
+        self.now_fn = now_fn
+        self.sleeper = sleeper or time.sleep
         self.max_quote_age_seconds = max_quote_age_seconds
         self.preset = preset
         self.enable_demo_orders = bool(enable_demo_orders)
@@ -100,6 +141,11 @@ class GoldDemoRunner:
         self.state = GoldDemoState()
         self.risk: GoldRiskConfig | None = None
         self.defaults = ResearchDefaults()
+        self._stop = False
+        self.cycles_run = 0
+
+    def request_stop(self) -> None:
+        self._stop = True
 
     def run_once(self, *, acquire_lock: bool = True) -> CycleResult:
         if acquire_lock:
@@ -110,16 +156,119 @@ class GoldDemoRunner:
             if acquire_lock:
                 self.lock.release()
 
+    def run(
+        self,
+        *,
+        once: bool = False,
+        max_cycles: int | None = None,
+        acquire_lock: bool = True,
+    ) -> CycleResult:
+        """Continuous unless once is true. The gold lock is held for the whole process."""
+        if acquire_lock:
+            self.lock.acquire()
+        last = CycleResult(True, 0, 0, 0, [])
+        try:
+            try:
+                while not self._stop:
+                    if self.now_fn is not None:
+                        self.now = require_aware_utc(self.now_fn())
+                    try:
+                        last = self._cycle()
+                    except (QuoteError, ClockError) as exc:
+                        self._log(None, "quote", str(exc))
+                        last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                    except RiskConfigError as exc:
+                        self._log(None, "risk_config", str(exc))
+                        last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                    except PreflightError as exc:
+                        if self._reconnect(exc):
+                            last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                        else:
+                            raise
+                    self.cycles_run += 1
+                    if once or (max_cycles is not None and self.cycles_run >= max_cycles):
+                        break
+                    self.sleeper(POLL_INTERVAL_SECONDS)
+            except KeyboardInterrupt:
+                self._stop = True
+            except Exception:
+                self._shutdown_manage()
+                raise
+            self._shutdown_manage()
+            return last
+        finally:
+            if acquire_lock:
+                self.lock.release()
+
+    def _reconnect(self, exc: Exception) -> bool:
+        attach = getattr(self.terminal, "attach", None)
+        if attach is None:
+            return False
+        try:
+            if self.terminal.account_info() is not None:
+                return False
+        except Exception:
+            pass
+        try:
+            attach()
+        except Exception:
+            return False
+        self._log(None, "reconnect", str(exc))
+        return True
+
+    def _shutdown_manage(self) -> None:
+        """On shutdown, manage owned exits once more, then leave remaining positions at the broker."""
+        try:
+            if self.now_fn is not None:
+                self.now = require_aware_utc(self.now_fn())
+            spec = read_live_spec(self.terminal, GOLD_SYMBOL)
+            self.state = load_state(self.state_path)
+            self._roll_day()
+            self.reconcile()
+            self._flatten_due(spec)
+            self._ensure_stops(spec)
+            save_state(self.state_path, self.state)
+            self._log(None, "shutdown", "managed owned exits; open positions stay at the broker with SL/TP")
+        except Exception as exc:  # noqa: BLE001 - shutdown must still release the lock
+            self._log(None, "shutdown", f"exit management incomplete: {exc}")
+
+    def _quote(self):
+        if self.now_fn is not None:
+            self.now = require_aware_utc(self.now_fn())
+        return read_fresh_quote(
+            self.terminal,
+            now=self.now,
+            max_quote_age_seconds=self.max_quote_age_seconds,
+        )
+
+    def _refresh_account(self) -> Any:
+        account = self.terminal.account_info()
+        if account is None:
+            raise PreflightError("account_info is missing")
+        assert_demo_account(account)
+        login = getattr(account, "login", None) if not isinstance(account, dict) else account.get("login")
+        if login is None:
+            raise GuardError("account login is missing")
+        if self.login_at_start is None:
+            self.login_at_start = int(login)
+        elif int(login) != int(self.login_at_start):
+            raise GuardError("attached account changed")
+        return account
+
     def _cycle(self) -> CycleResult:
         assert_magic_available(GOLD_MAGIC)
+        if self.now_fn is not None:
+            self.now = require_aware_utc(self.now_fn())
+        account = self._refresh_account()
         report = run_preflight(
             self.terminal,
             now=self.now,
             max_quote_age_seconds=self.max_quote_age_seconds,
         )
-        self.login_at_start = report.login
-        if self.news is None or self.news.coverage_warning:
-            raise PreflightError("news calendar is missing or does not cover the session")
+        if self.login_at_start is None:
+            self.login_at_start = report.login
+        elif int(report.login) != int(self.login_at_start):
+            raise GuardError("attached account changed")
         self.state = load_state(self.state_path)
         self._roll_day()
         notes: list[str] = []
@@ -127,7 +276,13 @@ class GoldDemoRunner:
         sent = closed = modified = 0
 
         if self.enable_demo_orders:
-            self.risk = load_risk_config(self.risk_config_path)
+            try:
+                self.risk = load_risk_config(self.risk_config_path)
+            except RiskConfigError:
+                if self.risk is None:
+                    raise
+                self._log(None, "risk_config", "risk config unreadable; new entries blocked")
+                self.risk = None
         elif self.risk_config_path is not None:
             try:
                 self.risk = load_risk_config(self.risk_config_path)
@@ -147,14 +302,14 @@ class GoldDemoRunner:
         if m1 is None or m1.empty:
             raise PreflightError("completed M1 bars are missing")
 
-        presets = [item for item in V2_PRESETS if self.preset in (None, item.name)]
-        if self.preset is not None and self.preset not in PRIMARY_PRESETS:
-            raise PreflightError(f"unknown gold preset {self.preset}")
+        selected = select_presets(self.preset)
+        presets = [item for item in V2_PRESETS if item.name in selected]
         m5 = complete_closed_m5(m1)
+        balance = float(getattr(account, "balance", report.balance))
         for preset in presets:
             built = generate_setups(m5, preset)
             for setup in built.setups:
-                decision = self._consider_setup(setup, m1, report.spec, report.balance, report.quote.bid, report.quote.ask)
+                decision = self._consider_setup(setup, m1, report.spec, balance, report.quote.bid, report.quote.ask)
                 if decision == "sent":
                     sent += 1
                 elif decision:
@@ -188,56 +343,130 @@ class GoldDemoRunner:
             )
 
     def _positions(self) -> list[Any]:
-        raw = self.terminal.positions_get()
-        if raw is None:
+        scoped = self.terminal.positions_get(symbol=GOLD_SYMBOL)
+        if scoped is None:
             raise PreflightError("positions are missing")
-        return list(raw)
+        rows = list(scoped)
+        known = set(self.state.reconciled) | set(self.state.awaiting_pnl)
+        seen = {str(position_ticket(pos)) for pos in rows}
+        for ticket in known:
+            if ticket in seen:
+                continue
+            found = self.terminal.positions_get(ticket=int(ticket))
+            if found is None:
+                raise PreflightError("positions are missing")
+            for pos in found:
+                rows.append(pos)
+                if int(getattr(pos, "magic", 0) or 0) == GOLD_MAGIC and str(getattr(pos, "symbol", "")) != GOLD_SYMBOL:
+                    raise OwnershipError("gold magic is present on a symbol other than XAUUSD")
+        return rows
 
     def reconcile(self) -> None:
-        account = self.terminal.account_info()
-        assert_demo_account(account)
+        account = self._refresh_account()
         positions = self._positions()
         pending = self.state.pending
-        if pending is not None:
+        if pending is not None and pending.get("kind") == "close":
+            self._resolve_pending_close(positions, pending)
+            pending = self.state.pending
+        elif pending is not None:
             self._resolve_pending(positions, pending)
             pending = self.state.pending
         owned_positions(positions, account=account, reconciled=self.state.reconciled, pending=pending)
         live_tickets = {str(position_ticket(pos)) for pos in positions}
         for ticket in list(self.state.reconciled):
             if ticket not in live_tickets:
-                self._book_closed_ticket(ticket)
+                self.state.awaiting_pnl[ticket] = dict(self.state.reconciled[ticket])
                 self.state.reconciled.pop(ticket, None)
+        self._book_awaiting()
 
-    def _book_closed_ticket(self, ticket: str) -> None:
-        deals = self.terminal.history_deals_get()
-        if deals is None:
-            raise PreflightError("deal history is missing while booking a closed gold ticket")
-        pnl = 0.0
-        found = False
-        for deal in deals:
-            position_id = str(getattr(deal, "position_id", getattr(deal, "position", "")))
-            if position_id != str(ticket):
+    def _book_awaiting(self) -> None:
+        for ticket in list(self.state.awaiting_pnl):
+            if ticket in self.state.booked_close_tickets:
+                self.state.awaiting_pnl.pop(ticket, None)
                 continue
-            if int(getattr(deal, "magic", GOLD_MAGIC)) != GOLD_MAGIC:
+            deals = self.terminal.history_deals_get(position=int(ticket))
+            if deals is None:
+                raise PreflightError("deal history is missing while booking a closed gold ticket")
+            matched = []
+            for deal in deals:
+                position_id = str(getattr(deal, "position_id", getattr(deal, "position", "")))
+                if position_id != str(ticket):
+                    continue
+                magic = int(getattr(deal, "magic", 0) or 0)
+                if magic not in {0, GOLD_MAGIC}:
+                    continue
+                if str(getattr(deal, "symbol", GOLD_SYMBOL)) != GOLD_SYMBOL:
+                    continue
+                matched.append(deal)
+            if not matched:
                 continue
-            if str(getattr(deal, "symbol", GOLD_SYMBOL)) != GOLD_SYMBOL:
+            if any(not getattr(deal, "time", None) for deal in matched):
                 continue
-            found = True
-            pnl += float(getattr(deal, "profit", 0.0) or 0.0)
-            pnl += float(getattr(deal, "commission", 0.0) or 0.0)
-            pnl += float(getattr(deal, "swap", 0.0) or 0.0)
-        if not found:
-            # Closed without history is treated as a loss of the recorded risk if present.
-            record = self.state.reconciled.get(ticket) or {}
-            pnl = -abs(float(record.get("risk_usd", 0.0) or 0.0))
-        if pnl < 0:
-            self.state.realized_loss_usd += abs(pnl)
+            entry_volume = 0.0
+            exit_volume = 0.0
+            latest_exit = None
+            for deal in matched:
+                entry_kind = int(getattr(deal, "entry", 0) or 0)
+                volume = float(getattr(deal, "volume", 0.0) or 0.0)
+                if entry_kind == 0:
+                    entry_volume += volume
+                elif entry_kind in {1, 3}:
+                    exit_volume += volume
+                    if latest_exit is None or int(deal.time) >= int(latest_exit):
+                        latest_exit = deal.time
+            if entry_volume <= 0 or exit_volume + 1e-9 < entry_volume or latest_exit is None:
+                continue
+            pnl = 0.0
+            for deal in matched:
+                pnl += float(getattr(deal, "profit", 0.0) or 0.0)
+                pnl += float(getattr(deal, "commission", 0.0) or 0.0)
+                pnl += float(getattr(deal, "swap", 0.0) or 0.0)
+                pnl += float(getattr(deal, "fee", 0.0) or 0.0)
+            close_day = str(utc_to_israel(server_epoch_to_utc(latest_exit, dst_rule=SERVER_DST_RULE)).date())
+            if pnl < 0 and close_day == self.state.day:
+                self.state.realized_loss_usd += abs(pnl)
+            self.state.booked_close_tickets.append(ticket)
+            self.state.awaiting_pnl.pop(ticket, None)
+            self._log(None, "booked_close", f"ticket {ticket} pnl {pnl:.2f}")
+
+    def _resolve_pending_close(self, positions: list[Any], pending: dict[str, Any]) -> None:
+        ticket = str(pending.get("ticket") or "")
+        live = [pos for pos in positions if str(position_ticket(pos)) == ticket]
+        if len(live) > 1:
+            raise OwnershipError("close ticket matches more than one position")
+        if not live:
+            record = self.state.reconciled.pop(ticket, None) or self.state.awaiting_pnl.get(ticket) or {
+                "symbol": GOLD_SYMBOL,
+                "magic": GOLD_MAGIC,
+            }
+            if ticket not in self.state.booked_close_tickets:
+                self.state.awaiting_pnl[ticket] = dict(record)
+            self.state.pending = None
+            self._book_awaiting()
+            return
+        fresh = live[0]
+        if int(getattr(fresh, "magic", 0)) != GOLD_MAGIC or str(getattr(fresh, "symbol", "")) != GOLD_SYMBOL:
+            raise OwnershipError("pending close ticket ownership changed")
+        live_volume = float(getattr(fresh, "volume", 0.0))
+        requested = float(pending.get("volume", 0.0))
+        if live_volume + 1e-9 < requested and ticket in self.state.reconciled:
+            self.state.reconciled[ticket]["volume"] = live_volume
+            self.state.pending = None
+            self._log(None, "reconcile", f"partial close observed for ticket {ticket}")
+            return
+        if abs(live_volume - requested) <= 1e-9 and str(pending.get("status")) == "unknown":
+            self.state.pending = None
+            self._log(None, "reconcile", f"close ticket {ticket} still open at the same volume; next cycle may flatten")
+            return
+        pending["status"] = "unknown"
+        self.state.pending = pending
+        self._log(None, "reconcile", "unknown close not retried")
 
     def _resolve_pending(self, positions: list[Any], pending: dict[str, Any]) -> None:
         matches = []
         for pos in positions:
             ticket = str(position_ticket(pos))
-            if ticket in self.state.reconciled:
+            if ticket in self.state.reconciled or ticket in self.state.awaiting_pnl:
                 continue
             if str(getattr(pos, "symbol", "")) != GOLD_SYMBOL:
                 continue
@@ -248,7 +477,9 @@ class GoldDemoRunner:
             direction = "long" if int(getattr(pos, "type", 0)) == 0 else "short"
             if direction != pending.get("direction"):
                 continue
-            if abs(float(getattr(pos, "volume", 0.0)) - float(pending.get("volume", 0.0))) > 1e-9:
+            volume = float(getattr(pos, "volume", 0.0))
+            requested = float(pending.get("volume", 0.0))
+            if volume - 1e-9 > requested or volume <= 0:
                 continue
             matches.append(pos)
         if len(matches) > 1:
@@ -266,19 +497,33 @@ class GoldDemoRunner:
                 "preset": pending.get("preset", ""),
                 "flatten_utc": pending.get("flatten_utc", ""),
                 "signal_key": pending.get("signal_key", ""),
+                "risk_usd": float(pending.get("risk_usd", 0.0) or 0.0),
             }
             self.state.pending = None
             self.state.trades += 1
-            self._log(None, "reconcile", f"adopted ticket {ticket}")
+            self._log(None, "reconcile", f"adopted ticket {ticket} volume {float(pos.volume)}")
             return
         status = str(pending.get("status", "unknown"))
         if status == "rejected":
             self.state.pending = None
             self._log(None, "reconcile", "rejected submission left no position")
             return
-        deals = self.terminal.history_deals_get()
+        submitted_raw = pending.get("submitted_utc")
+        if not submitted_raw:
+            pending["status"] = "unknown"
+            self.state.pending = pending
+            self._log(None, "reconcile", "unknown submission missing submit time; not retried")
+            return
+        submitted = pd.Timestamp(submitted_raw)
+        if submitted.tzinfo is None:
+            submitted = submitted.tz_localize("UTC")
+        deals = self.terminal.history_deals_get(
+            submitted.to_pydatetime(),
+            self.now.to_pydatetime(),
+        )
         if deals is None:
             raise PreflightError("deal history is missing while reconciling an uncertain submission")
+        known = set(self.state.reconciled) | set(self.state.awaiting_pnl) | set(self.state.booked_close_tickets)
         closed_matches = []
         for deal in deals:
             if int(getattr(deal, "magic", 0)) != GOLD_MAGIC:
@@ -287,40 +532,72 @@ class GoldDemoRunner:
                 continue
             if int(getattr(deal, "entry", 0)) != 0:
                 continue
+            ticket = str(getattr(deal, "position_id", getattr(deal, "position", "")) or "")
+            if not ticket or ticket in known:
+                continue
+            raw_time = getattr(deal, "time", None)
+            if not raw_time:
+                continue
+            deal_utc = server_epoch_to_utc(raw_time, dst_rule=SERVER_DST_RULE)
+            if deal_utc + pd.Timedelta(seconds=2) < submitted:
+                continue
             volume = float(getattr(deal, "volume", 0.0) or 0.0)
-            if abs(volume - float(pending.get("volume", 0.0))) > 1e-9:
+            requested = float(pending.get("volume", 0.0))
+            if volume <= 0 or volume - 1e-9 > requested:
                 continue
             closed_matches.append(deal)
         if len(closed_matches) == 1:
+            deal = closed_matches[0]
+            ticket = str(getattr(deal, "position_id", getattr(deal, "position", "")) or "")
+            if ticket and ticket not in self.state.booked_close_tickets:
+                self.state.awaiting_pnl[ticket] = {
+                    "symbol": GOLD_SYMBOL,
+                    "magic": GOLD_MAGIC,
+                    "volume": float(getattr(deal, "volume", 0.0) or 0.0),
+                    "risk_usd": float(pending.get("risk_usd", 0.0) or 0.0),
+                }
             self.state.pending = None
             self.state.trades += 1
+            self._book_awaiting()
             self._log(None, "reconcile", "uncertain submission found in deal history; not resent")
             return
         if len(closed_matches) > 1:
             raise OwnershipError("uncertain submission matches more than one deal")
-        # Unknown outcome: keep the pending record and do not resend.
         pending["status"] = "unknown"
         self.state.pending = pending
         self._log(None, "reconcile", "unknown submission not retried")
 
     def _guard_mutation(self, request: dict[str, Any], *, position: Any | None = None) -> None:
-        account = self.terminal.account_info()
+        account = self._refresh_account()
         assert_demo_account(account)
-        login = getattr(account, "login", None) if not isinstance(account, dict) else account.get("login")
-        if self.login_at_start is not None and int(login) != int(self.login_at_start):
-            raise GuardError("attached account changed before mutation")
         assert_request_symbol(request)
         info = self.terminal.symbol_info(GOLD_SYMBOL)
         assert_exact_symbol(str(request.get("symbol")), info)
         if position is not None:
-            assert_manageable(position, self.state.reconciled)
+            fresh = self._refetch_position(int(position.ticket), int(position.magic))
+            assert_manageable(fresh, self.state.reconciled)
         if not self.enable_demo_orders:
             raise GuardError("demo orders are not enabled")
+
+    def _refetch_position(self, ticket: int, magic: int) -> Any:
+        rows = self.terminal.positions_get(ticket=int(ticket))
+        if rows is None:
+            raise OwnershipError("positions are missing while confirming ticket")
+        matches = [pos for pos in rows if int(getattr(pos, "ticket", 0)) == int(ticket)]
+        if len(matches) != 1:
+            raise OwnershipError("position ticket could not be confirmed")
+        fresh = matches[0]
+        if int(getattr(fresh, "magic", 0)) != int(magic) or int(magic) != GOLD_MAGIC:
+            raise OwnershipError("position magic does not match the gold ticket")
+        if str(getattr(fresh, "symbol", "")) != GOLD_SYMBOL:
+            raise OwnershipError("position symbol is not exact XAUUSD")
+        return fresh
 
     def _send(self, request: dict[str, Any], *, position: Any | None = None) -> Any:
         self._guard_mutation(request, position=position)
         if not self.enable_demo_orders:
             return None
+        check_request(self.terminal, request)
         return self.terminal.order_send(request)
 
     def _consider_setup(
@@ -333,7 +610,12 @@ class GoldDemoRunner:
         ask: float,
     ) -> str:
         key = f"{setup.preset}:{setup.local_date}:{setup.confirm_close.isoformat()}"
-        if self.now < setup.confirm_close or self.now >= setup.confirm_close + pd.Timedelta(minutes=1):
+        if self.now < setup.confirm_close:
+            return ""
+        if self.now >= setup.confirm_close + pd.Timedelta(minutes=1):
+            if key not in self.state.attempted_signals:
+                self.state.attempted_signals.append(key)
+                return "missed_signal"
             return ""
         if key in self.state.attempted_signals:
             return "already_attempted"
@@ -341,14 +623,14 @@ class GoldDemoRunner:
             return "pending_submission"
         if self.kill_path.exists():
             return "kill_switch"
+        if not news_covers_entry(self.news, self.now):
+            return "stale_news"
         if self.defaults.avoid_friday_late and (
             is_friday_late_israel(setup.confirm_close) or is_friday_late_israel(self.now)
         ):
             self.state.attempted_signals.append(key)
             return "friday_late"
-        if self.news is None or self.news.coverage_warning:
-            raise PreflightError("news calendar is missing or does not cover the session")
-        if self.news.blackout(setup.confirm_close) or self.news.blackout(self.now):
+        if self.news is not None and (self.news.blackout(setup.confirm_close) or self.news.blackout(self.now)):
             self.state.attempted_signals.append(key)
             return "news_blackout"
         fill_local = setup.confirm_close.tz_convert(setup.timezone)
@@ -362,8 +644,14 @@ class GoldDemoRunner:
             self.state.attempted_signals.append(key)
             return "flatten_reached"
 
+        quote = self._quote()
+        bid = quote.bid
+        ask = quote.ask
         entry = ask if setup.direction == "long" else bid
         sl = float(setup.sl)
+        digits = int(spec.digits)
+        entry = snap_price(entry, spec.tick_size, digits)
+        sl = snap_price(sl, spec.tick_size, digits)
         if setup.direction == "long":
             if entry <= sl:
                 self.state.attempted_signals.append(key)
@@ -378,7 +666,7 @@ class GoldDemoRunner:
             self.state.attempted_signals.append(key)
             return "stop_distance_gt_2atr"
         if setup.target_mode == "absolute":
-            tp = float(setup.tp)
+            tp = snap_price(float(setup.tp), spec.tick_size, digits)
             reward = (tp - entry) if setup.direction == "long" else (entry - tp)
             if setup.direction == "long" and entry >= tp:
                 self.state.attempted_signals.append(key)
@@ -390,7 +678,8 @@ class GoldDemoRunner:
                 self.state.attempted_signals.append(key)
                 return "reward_risk_below_min"
         else:
-            tp = entry + setup.target_r * stop_dist if setup.direction == "long" else entry - setup.target_r * stop_dist
+            raw_tp = entry + setup.target_r * stop_dist if setup.direction == "long" else entry - setup.target_r * stop_dist
+            tp = snap_price(raw_tp, spec.tick_size, digits)
 
         spread = max(0.0, ask - bid)
         typical_series = expanding_typical_spread(m1)
@@ -411,7 +700,10 @@ class GoldDemoRunner:
             return "orders_disabled"
 
         if self.risk is None:
-            raise RiskConfigError("gold risk config is required before enabling orders")
+            return "risk_config_unavailable"
+        currency = str(getattr(self._refresh_account(), "currency", "") or "")
+        if currency != "USD":
+            return "non_usd_account"
         if self.state.trades >= self.risk.max_trades_per_day:
             return "max_trades"
         if self.state.realized_loss_usd >= self.risk.max_daily_loss_usd:
@@ -426,8 +718,10 @@ class GoldDemoRunner:
         if not ok:
             self.state.attempted_signals.append(key)
             return reason
+        if self.state.realized_loss_usd + float(risk_usd) > self.risk.max_daily_loss_usd + 1e-9:
+            return "max_daily_loss"
 
-        account = self.terminal.account_info()
+        account = self._refresh_account()
         positions_now = self._positions()
         owned = owned_positions(
             positions_now,
@@ -437,50 +731,56 @@ class GoldDemoRunner:
         )
         if owned:
             return "one_position_at_a_time"
-        from xauusd_research.demo.guards import is_netting
-
         if is_netting(account) and any(str(getattr(pos, "symbol", "")) == GOLD_SYMBOL for pos in positions_now):
             raise OwnershipError("netting account already has an XAUUSD position")
         exposure = sum(float(pos.volume) for pos in owned) + lots
         if exposure - 1e-12 > self.risk.max_concurrent_exposure_lots:
             return "max_concurrent_exposure"
 
-        quote = read_fresh_quote(
-            self.terminal,
-            now=self.now,
-            max_quote_age_seconds=self.max_quote_age_seconds,
-        )
-        entry = quote.ask if setup.direction == "long" else quote.bid
-        if setup.target_mode != "absolute":
-            if setup.direction == "long":
-                stop_dist = entry - sl
-                tp = entry + setup.target_r * stop_dist
-            else:
-                stop_dist = sl - entry
-                tp = entry - setup.target_r * stop_dist
-        digits = int(spec.digits)
+        later = self._quote()
+        if abs(later.bid - bid) > spec.tick_size + 1e-12 or abs(later.ask - ask) > spec.tick_size + 1e-12:
+            return "quote_changed"
+
+        entry_px = entry
+        sl_px = sl
+        tp_px = tp
+        if setup.direction == "long" and not (sl_px < entry_px < tp_px):
+            self.state.attempted_signals.append(key)
+            return "fill_wrong_side_of_stop"
+        if setup.direction == "short" and not (tp_px < entry_px < sl_px):
+            self.state.attempted_signals.append(key)
+            return "fill_wrong_side_of_stop"
+        filling = allowed_filling(spec)
         request = {
             "action": TRADE_ACTION_DEAL,
             "symbol": GOLD_SYMBOL,
             "volume": float(lots),
             "type": ORDER_TYPE_BUY if setup.direction == "long" else ORDER_TYPE_SELL,
-            "price": round(float(entry), digits),
-            "sl": round(float(sl), digits),
-            "tp": round(float(tp), digits),
+            "price": entry_px,
+            "sl": sl_px,
+            "tp": tp_px,
             "deviation": 20,
             "magic": GOLD_MAGIC,
             "comment": GOLD_COMMENT,
             "type_time": 0,
-            "type_filling": 1,
+            "type_filling": filling,
         }
+        self._guard_mutation(request)
+        try:
+            check_request(self.terminal, request)
+        except PreflightError as exc:
+            self.state.attempted_signals.append(key)
+            save_state(self.state_path, self.state)
+            self._log(setup, "order_check_rejected", str(exc))
+            return "order_check_rejected"
         self.state.attempted_signals.append(key)
         self.state.pending = {
             "status": "submitted",
             "signal_key": key,
             "direction": setup.direction,
             "volume": float(lots),
-            "sl": float(sl),
-            "tp": float(tp),
+            "sl": float(sl_px),
+            "tp": float(tp_px),
             "preset": setup.preset,
             "flatten_utc": setup.flatten_utc.isoformat(),
             "comment": GOLD_COMMENT,
@@ -502,14 +802,14 @@ class GoldDemoRunner:
             self.reconcile()
             return "unknown_submission"
         retcode = int(getattr(result, "retcode", -1))
-        if retcode in UNKNOWN_RETCODES or retcode in {10008, 10010}:
+        if retcode in UNKNOWN_RETCODES or retcode == 10008:
             self.state.pending["status"] = "unknown"
             save_state(self.state_path, self.state)
             self.reconcile()
             if self.state.pending is None:
                 return "sent"
             return "unknown_submission"
-        if retcode not in SUCCESS_RETCODES:
+        if retcode not in SUCCESS_RETCODES and retcode != TRADE_RETCODE_DONE_PARTIAL:
             self.state.pending["status"] = "rejected"
             save_state(self.state_path, self.state)
             self.reconcile()
@@ -521,28 +821,62 @@ class GoldDemoRunner:
             save_state(self.state_path, self.state)
             self.reconcile()
             return "unknown_submission"
-        self.state.reconciled[str(ticket)] = {
+        actual = self._filled_position(ticket, setup.direction, lots)
+        if actual is None:
+            self.state.pending["status"] = "unknown"
+            save_state(self.state_path, self.state)
+            self.reconcile()
+            return "unknown_submission" if self.state.pending is not None else "sent"
+        self.state.reconciled[str(actual.ticket)] = {
             "symbol": GOLD_SYMBOL,
             "magic": GOLD_MAGIC,
-            "volume": float(lots),
+            "volume": float(actual.volume),
             "direction": setup.direction,
-            "sl": float(sl),
-            "tp": float(tp),
+            "sl": float(sl_px),
+            "tp": float(tp_px),
             "preset": setup.preset,
-                "flatten_utc": setup.flatten_utc.isoformat(),
-                "signal_key": key,
-                "risk_usd": float(risk_usd),
-            }
+            "flatten_utc": setup.flatten_utc.isoformat(),
+            "signal_key": key,
+            "risk_usd": float(risk_usd),
+        }
         self.state.pending = None
         self.state.trades += 1
-        self._log(setup, "sent", f"ticket {ticket}")
+        self._log(setup, "sent", f"ticket {actual.ticket} volume {float(actual.volume)}")
         save_state(self.state_path, self.state)
-        _ = COST_SCENARIOS
+        _ = TRADE_RETCODE_DONE
         return "sent"
+
+    def _filled_position(self, ticket: int, direction: str, requested: float) -> Any | None:
+        rows = self.terminal.positions_get(symbol=GOLD_SYMBOL)
+        if rows is None:
+            raise PreflightError("positions are missing after fill")
+        by_ticket = [pos for pos in rows if int(getattr(pos, "ticket", 0)) == int(ticket)]
+        if len(by_ticket) == 1:
+            pos = by_ticket[0]
+            if int(getattr(pos, "magic", 0)) != GOLD_MAGIC:
+                raise OwnershipError("filled ticket magic mismatch")
+            return pos
+        matches = []
+        for pos in rows:
+            if int(getattr(pos, "magic", 0)) != GOLD_MAGIC:
+                continue
+            if str(position_ticket(pos)) in self.state.reconciled:
+                continue
+            side = "long" if int(getattr(pos, "type", 0)) == 0 else "short"
+            if side != direction:
+                continue
+            if float(getattr(pos, "volume", 0.0)) - 1e-9 > float(requested):
+                continue
+            matches.append(pos)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise OwnershipError("fill matches more than one position")
+        return None
 
     def _flatten_due(self, spec: LiveSymbolSpec) -> int:
         closed = 0
-        account = self.terminal.account_info()
+        account = self._refresh_account()
         owned = owned_positions(
             self._positions(),
             account=account,
@@ -553,6 +887,8 @@ class GoldDemoRunner:
             ticket = str(position_ticket(pos))
             record = self.state.reconciled.get(ticket)
             if record is None:
+                continue
+            if self.state.pending is not None and self.state.pending.get("kind") == "close":
                 continue
             flatten_raw = record.get("flatten_utc") or ""
             if not flatten_raw:
@@ -565,33 +901,82 @@ class GoldDemoRunner:
             if not self.enable_demo_orders:
                 self._log(None, "flatten_skipped", "orders_disabled")
                 continue
-            quote = read_fresh_quote(
-                self.terminal,
-                now=self.now,
-                max_quote_age_seconds=self.max_quote_age_seconds,
-            )
-            direction_long = int(pos.type) == 0
+            fresh = self._refetch_position(int(pos.ticket), int(pos.magic))
+            quote = self._quote()
+            direction_long = int(fresh.type) == 0
+            price = quote.bid if direction_long else quote.ask
             request = {
                 "action": TRADE_ACTION_DEAL,
                 "symbol": GOLD_SYMBOL,
-                "volume": float(pos.volume),
+                "volume": float(fresh.volume),
                 "type": ORDER_TYPE_SELL if direction_long else ORDER_TYPE_BUY,
-                "position": int(pos.ticket),
-                "price": float(quote.bid if direction_long else quote.ask),
+                "position": int(fresh.ticket),
+                "price": snap_price(price, spec.tick_size, spec.digits),
                 "magic": GOLD_MAGIC,
                 "comment": "xau_v2_flat",
+                "type_time": 0,
+                "type_filling": allowed_filling(spec),
             }
-            result = self._send(request, position=pos)
-            if result is not None and int(getattr(result, "retcode", -1)) in SUCCESS_RETCODES:
-                self.state.reconciled.pop(ticket, None)
+            self.state.pending = {
+                "status": "submitted",
+                "kind": "close",
+                "ticket": ticket,
+                "volume": float(fresh.volume),
+                "direction": "short" if direction_long else "long",
+            }
+            save_state(self.state_path, self.state)
+            try:
+                result = self._send(request, position=fresh)
+            except PreflightError as exc:
+                self.state.pending = None
+                save_state(self.state_path, self.state)
+                self._log(None, "order_check_rejected", str(exc))
+                continue
+            except (GuardError, OwnershipError, QuoteError, ClockError):
+                self.state.pending = None
+                save_state(self.state_path, self.state)
+                raise
+            except Exception:
+                self.state.pending["status"] = "unknown"
+                save_state(self.state_path, self.state)
+                continue
+            if result is None:
+                self.state.pending["status"] = "unknown"
+                save_state(self.state_path, self.state)
+                continue
+            retcode = int(getattr(result, "retcode", -1))
+            if retcode in UNKNOWN_RETCODES:
+                self.state.pending["status"] = "unknown"
+                save_state(self.state_path, self.state)
+                continue
+            self.state.pending = None
+            if retcode not in SUCCESS_RETCODES and retcode != TRADE_RETCODE_DONE_PARTIAL:
+                save_state(self.state_path, self.state)
+                self._log(None, "close_rejected", f"retcode {retcode}")
+                continue
+            if retcode in SUCCESS_RETCODES or retcode == TRADE_RETCODE_DONE_PARTIAL:
+                remaining = self.terminal.positions_get(ticket=int(fresh.ticket))
+                if remaining is None:
+                    raise PreflightError("positions are missing after close")
+                still = [
+                    item
+                    for item in remaining
+                    if int(getattr(item, "ticket", 0)) == int(fresh.ticket)
+                ]
+                if still:
+                    record["volume"] = float(still[0].volume)
+                    self.state.reconciled[ticket] = record
+                else:
+                    self.state.awaiting_pnl[ticket] = dict(record)
+                    self.state.reconciled.pop(ticket, None)
+                    self._book_awaiting()
                 closed += 1
                 self._log(None, "flatten", f"ticket {ticket}")
-        _ = spec
         return closed
 
     def _ensure_stops(self, spec: LiveSymbolSpec) -> int:
         modified = 0
-        account = self.terminal.account_info()
+        account = self._refresh_account()
         owned = owned_positions(
             self._positions(),
             account=account,
@@ -603,25 +988,26 @@ class GoldDemoRunner:
             record = self.state.reconciled.get(ticket)
             if record is None:
                 continue
-            want_sl = float(record.get("sl", 0.0))
-            want_tp = float(record.get("tp", 0.0))
+            want_sl = snap_price(float(record.get("sl", 0.0)), spec.tick_size, spec.digits)
+            want_tp = snap_price(float(record.get("tp", 0.0)), spec.tick_size, spec.digits)
             if abs(float(pos.sl) - want_sl) <= spec.point and abs(float(pos.tp) - want_tp) <= spec.point:
                 continue
             if not self.enable_demo_orders:
                 continue
-            read_fresh_quote(
-                self.terminal,
-                now=self.now,
-                max_quote_age_seconds=self.max_quote_age_seconds,
-            )
+            fresh = self._refetch_position(int(pos.ticket), int(pos.magic))
+            self._quote()
             request = {
                 "action": TRADE_ACTION_SLTP,
                 "symbol": GOLD_SYMBOL,
-                "position": int(pos.ticket),
+                "position": int(fresh.ticket),
                 "sl": want_sl,
                 "tp": want_tp,
             }
-            result = self._send(request, position=pos)
+            try:
+                result = self._send(request, position=fresh)
+            except PreflightError as exc:
+                self._log(None, "order_check_rejected", str(exc))
+                continue
             if result is not None and int(getattr(result, "retcode", -1)) in SUCCESS_RETCODES:
                 modified += 1
         return modified
