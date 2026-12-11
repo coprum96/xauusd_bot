@@ -19,7 +19,7 @@ Both presets are labeled exploratory. Sensitivity checks are not candidates to r
 
 The command accepts an independently pre-scoped M1 file that ends strictly before the frozen `validation_end = 2026-07-15T21:00:00Z`. It reads the existing frozen split bounds and does not recompute or write them. It does not open the full export, and it does not run freeze or hold-out commands.
 
-A row at or after `validation_end` is rejected. It is not dropped. The loader verifies broker-timezone conversion, the scoped range, that the first converted bar equals frozen `data_first`, and that train and validation are both nonempty and clean. Only the scoped input checksum is recorded. News coverage is checked over the scoped test range. Incomplete coverage is `INCONCLUSIVE`.
+A row at or after `validation_end` is rejected. It is not dropped. The loader verifies broker-timezone conversion, the scoped range, that the first converted bar equals frozen `data_first`, and that train and validation are both nonempty and clean. The validation segment must reach the expected end: the last scoped bar must lie within one trading-day gap of the frozen `validation_end`, and that tolerance is no more than the normal weekend gap. Internal gaps larger than a normal market closure are rejected. Only the scoped input checksum is recorded. News coverage is checked over the scoped test range using USD high-impact events, the same events used by the blackout. Incomplete relevant coverage, including gaps inside the range, is `INCONCLUSIVE`.
 
 ## Shared rules
 
@@ -39,7 +39,9 @@ Timezone: `Europe/London`.
 
 L/H freeze from 00:00–08:00. In 08:00–10:00, a long sweep is an M5 low `<= L - 0.20A`; a short sweep is an M5 high `>= H + 0.20A`. A two-sided sweep is rejected when the setup excursions beyond both edges. Reclaim is a strict close inside `(L, H)` on the sweep bar or the immediately next M5; otherwise the setup expires.
 
-The long stop is the sweep-to-confirmation low minus `0.10A`. The short stop is the sweep-to-confirmation high plus `0.10A`. The target is `(H+L)/2`. The attempt is skipped if the target is on the wrong side of the fill or reward/risk is below 1.2. The position flattens at 11:00.
+The long stop is the sweep-to-confirmation low minus `0.10A`. The short stop is the sweep-to-confirmation high plus `0.10A`. The target is `(H+L)/2`. The attempt is skipped if the target is on the wrong side of the fill or reward/risk is below 1.2. Entry fills must be strictly before 10:00 London. The position flattens at 11:00.
+
+If a sweep expires without a valid reclaim, scanning continues. The failed reclaim bar may start a new sweep when it qualifies. After the first fully formed reclaim setup, the day stands down.
 
 Sensitivity only: sweep multiple 0.16 and 0.24.
 
@@ -78,3 +80,7 @@ xauusd-research-v2 --csv data/XAUUSD_M1_scoped_before_20260715T210000Z.csv --spe
 ```
 
 This task runs synthetic fixtures only and makes no performance claim.
+
+## Changelog
+
+- 2026-12-11: Amendment. London entry cutoff is 10:00, strictly before. Flatten stays 11:00. Reason: the protocol JSON had recorded the London entry cutoff as 11:00, which is the flatten time, while fills must occur strictly before 10:00 Europe/London.

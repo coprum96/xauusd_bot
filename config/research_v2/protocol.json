@@ -76,7 +76,8 @@
       "target": "(H+L)/2",
       "min_reward_risk": 1.2,
       "flatten": "11:00",
-      "entry_cutoff": "11:00"
+      "entry_cutoff": "10:00",
+      "entry_cutoff_strictly_before": true
     },
     {
       "name": "ny_compressed_orb_retest",
@@ -132,5 +133,12 @@
     "state": "state/research_v2",
     "config": "config/research_v2"
   },
-  "later_review_command": "xauusd-research-v2 --csv data/XAUUSD_M1_scoped_before_20260715T210000Z.csv --spec config/xauusd_spec.json --bounds config/split_bounds.json --news config/news_calendar.csv --reports reports/research_v2 --state state/research_v2"
+  "later_review_command": "xauusd-research-v2 --csv data/XAUUSD_M1_scoped_before_20260715T210000Z.csv --spec config/xauusd_spec.json --bounds config/split_bounds.json --news config/news_calendar.csv --reports reports/research_v2 --state state/research_v2",
+  "changelog": [
+    {
+      "date": "2026-12-11",
+      "amendment": "London entry cutoff set to 10:00, strictly before; flatten remains 11:00.",
+      "reason": "The protocol JSON recorded the London entry cutoff as 11:00, which is the flatten time. Entry fills must occur strictly before 10:00 Europe/London, separate from the 11:00 flatten."
+    }
+  ]
 }

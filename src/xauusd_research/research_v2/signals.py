@@ -9,6 +9,10 @@ import pandas as pd
 from xauusd_research.research_v2.bars import bar_at, contiguous, wilder_atr
 from xauusd_research.timeutils import get_zoneinfo
 
+LONDON_ENTRY_CUTOFF = "10:00"
+LONDON_FLATTEN = "11:00"
+LONDON_ENTRY_CUTOFF_STRICTLY_BEFORE = True
+
 
 @dataclass(frozen=True)
 class V2Preset:
@@ -210,8 +214,10 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
             continue
         high = float(ranged["high"].max())
         low = float(ranged["low"].min())
-        flatten = _local_stamp(day, 11, 0, tz)
-        cutoff = _local_stamp(day, 10, 0, tz)
+        flatten_h, flatten_m = (int(part) for part in LONDON_FLATTEN.split(":"))
+        cutoff_h, cutoff_m = (int(part) for part in LONDON_ENTRY_CUTOFF.split(":"))
+        flatten = _local_stamp(day, flatten_h, flatten_m, tz)
+        cutoff = _local_stamp(day, cutoff_h, cutoff_m, tz)
 
         def _two_sided(parts: list[tuple[pd.Timestamp, pd.Series]]) -> bool:
             saw_low = any(float(item[1]["low"]) < low for item in parts)
@@ -284,10 +290,10 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
                 formed = "stop"
                 break
             if expired or confirmed is None:
-                # Resume after the bars examined for this expired sweep.
+                # The failed reclaim bar may itself be a fresh sweep.
                 if len(bars) > 1 and bars[-1][0] in sweep_opens:
-                    index = sweep_opens.index(bars[-1][0]) + 1
-                    prev_expected = bars[-1][0]
+                    index = sweep_opens.index(bars[-1][0])
+                    prev_expected = bars[-1][0] - pd.Timedelta(minutes=5)
                 else:
                     index += 1
                 continue

@@ -104,6 +104,48 @@ def _reject_post_cutoff(index: pd.DatetimeIndex, cutoff: pd.Timestamp) -> None:
         )
 
 
+ONE_TRADING_DAY = pd.Timedelta(hours=24)
+NORMAL_WEEKEND_GAP = pd.Timedelta(hours=60)
+NORMAL_DAILY_CLOSURE = pd.Timedelta(hours=2)
+
+
+def _spans_weekend(prev: pd.Timestamp, current: pd.Timestamp) -> bool:
+    cursor = prev.normalize()
+    end = current.normalize()
+    while cursor <= end:
+        if cursor.weekday() >= 5:
+            return True
+        cursor = cursor + pd.Timedelta(days=1)
+    return False
+
+
+def _reject_internal_gaps(index: pd.DatetimeIndex) -> None:
+    if len(index) < 2:
+        return
+    previous = pd.Timestamp(index[0]).tz_convert("UTC")
+    for stamp in index[1:]:
+        current = pd.Timestamp(stamp).tz_convert("UTC")
+        delta = current - previous
+        if delta <= pd.Timedelta(minutes=1):
+            previous = current
+            continue
+        weekend = _spans_weekend(previous, current)
+        if weekend and delta <= NORMAL_WEEKEND_GAP:
+            previous = current
+            continue
+        if (not weekend) and delta <= NORMAL_DAILY_CLOSURE:
+            previous = current
+            continue
+        if (not weekend) and delta <= ONE_TRADING_DAY and previous.weekday() < 5 and current.weekday() < 5:
+            # A one-day midweek closure is still within a normal market closure.
+            # Gaps larger than one trading day, and any gap of three days, are rejected.
+            previous = current
+            continue
+        raise ScopedInputError(
+            f"internal gap larger than a normal market closure: {previous} → {current} ({delta})"
+        )
+
+
 def _segment_clean(frame: pd.DataFrame, name: str) -> None:
     if frame.empty:
         raise ScopedInputError(f"{name} segment is empty")
@@ -232,14 +274,15 @@ def load_scoped_m1(
     _segment_clean(train, "train")
     _segment_clean(validation, "validation")
     last_bar = pd.Timestamp(frame.index[-1]).tz_convert("UTC")
-    expected_last = cutoff - pd.Timedelta(minutes=1)
-    # Validation is truncated when the scoped file stops before the frozen validation span.
-    if last_bar < expected_last - pd.Timedelta(days=3) or last_bar < pd.Timestamp(bounds.train_end).tz_convert("UTC"):
+    end_gap = cutoff - last_bar
+    tolerance = min(ONE_TRADING_DAY, NORMAL_WEEKEND_GAP)
+    if end_gap > tolerance or last_bar < pd.Timestamp(bounds.train_end).tz_convert("UTC"):
         raise ScopedInputError(
-            f"truncated validation: last bar {last_bar} does not reach the expected span before {cutoff}"
+            f"truncated validation: last bar {last_bar} is not within one trading-day gap of {cutoff}"
         )
     if last_bar >= cutoff or first_bar < expected_first:
         raise ScopedInputError("scoped span is outside the frozen bounds")
+    _reject_internal_gaps(frame.index)
 
     return ScopedLoad(
         frame=frame,

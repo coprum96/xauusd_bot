@@ -40,20 +40,40 @@ def scoped_news_coverage(
     parsed = pd.to_datetime(frame[cols["event_time_utc"]], utc=True, errors="coerce")
     if parsed.isna().any():
         return "news calendar has missing events"
-    times = sorted(pd.Timestamp(ts).tz_convert("UTC") for ts in parsed)
+    if "currency" not in cols or "impact" not in cols:
+        return "news calendar missing currency or impact"
+    relevant: list[pd.Timestamp] = []
+    for ts, currency, impact in zip(parsed, frame[cols["currency"]], frame[cols["impact"]]):
+        if pd.isna(ts):
+            return "news calendar has missing events"
+        if str(currency).upper() != "USD" or str(impact).lower() != "high":
+            continue
+        relevant.append(pd.Timestamp(ts).tz_convert("UTC"))
+    relevant.sort()
     start = pd.Timestamp(data_start).tz_convert("UTC")
     end = pd.Timestamp(data_end).tz_convert("UTC")
-    if calendar.coverage_warning:
-        return calendar.coverage_warning
-    inside = [ts for ts in times if start - pd.Timedelta(days=7) <= ts <= end + pd.Timedelta(days=7)]
-    if not inside:
-        return "news calendar has missing events inside the scoped range"
-    anchors = [start] + [ts for ts in times if start <= ts <= end] + [end]
-    for left, right in zip(anchors, anchors[1:]):
-        if right - left > pd.Timedelta(days=14):
+    if not relevant:
+        return "relevant USD high-impact news coverage is incomplete: events are missing"
+    near = [ts for ts in relevant if start - pd.Timedelta(days=7) <= ts <= end + pd.Timedelta(days=7)]
+    if not near:
+        return "relevant USD high-impact news coverage is incomplete: events are missing inside the scoped range"
+    if relevant[0] > start + pd.Timedelta(days=7) or relevant[-1] < end - pd.Timedelta(days=7):
+        # Endpoint coverage uses the relevant events only.
+        if not any(ts <= start + pd.Timedelta(days=7) for ts in relevant) or not any(
+            ts >= end - pd.Timedelta(days=7) for ts in relevant
+        ):
+            return "relevant USD high-impact news coverage is incomplete at the scoped range endpoints"
+    covering = [ts for ts in relevant if start - pd.Timedelta(days=7) <= ts <= end + pd.Timedelta(days=7)]
+    for left, right in zip(covering, covering[1:]):
+        if right - left > pd.Timedelta(days=16) and right > start and left < end:
             return (
-                f"news calendar gap inside the scoped range ({left} → {right}); events are missing"
+                f"relevant USD high-impact news coverage has a gap inside the scoped range "
+                f"({left} → {right}); events are missing"
             )
+    if covering and covering[0] > start + pd.Timedelta(days=7):
+        return "relevant USD high-impact news coverage is incomplete: gap at the start of the scoped range"
+    if covering and covering[-1] < end - pd.Timedelta(days=7):
+        return "relevant USD high-impact news coverage is incomplete: gap at the end of the scoped range"
     return None
 
 
