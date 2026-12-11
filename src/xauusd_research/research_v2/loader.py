@@ -12,6 +12,12 @@ from xauusd_research.config import load_instrument_spec
 from xauusd_research.data.loader import SyntheticDataError, _normalize_columns, synthetic_marker_path
 from xauusd_research.models import validate_candles
 from xauusd_research.research.splits import SplitBounds, SplitBoundsError, load_frozen_split_bounds
+from xauusd_research.research_v2.session_schedule import (
+    SessionGapError,
+    SessionSchedule,
+    default_session_schedule,
+    reject_internal_gaps,
+)
 from xauusd_research.timeutils import localize_mt5_server_index
 
 REQUIRED_VALIDATION_END = pd.Timestamp("2026-07-15T21:00:00Z")
@@ -106,78 +112,6 @@ def _reject_post_cutoff(index: pd.DatetimeIndex, cutoff: pd.Timestamp) -> None:
 
 ONE_TRADING_DAY = pd.Timedelta(hours=24)
 NORMAL_WEEKEND_GAP = pd.Timedelta(hours=60)
-NORMAL_DAILY_CLOSURE = pd.Timedelta(hours=2)
-
-
-def _spans_weekend(prev: pd.Timestamp, current: pd.Timestamp) -> bool:
-    cursor = prev.normalize()
-    end = current.normalize()
-    while cursor <= end:
-        if cursor.weekday() >= 5:
-            return True
-        cursor = cursor + pd.Timedelta(days=1)
-    return False
-
-
-MAX_HOLIDAY_GAP = pd.Timedelta(days=4)
-
-
-def _fully_contained_days(prev: pd.Timestamp, current: pd.Timestamp) -> list[pd.Timestamp]:
-    days: list[pd.Timestamp] = []
-    cursor = prev.normalize() + pd.Timedelta(days=1)
-    end = current.normalize()
-    while cursor < end:
-        days.append(cursor)
-        cursor = cursor + pd.Timedelta(days=1)
-    return days
-
-
-def _day_has_bars(index: pd.DatetimeIndex, day: pd.Timestamp) -> bool:
-    start = day.normalize()
-    stop = start + pd.Timedelta(days=1)
-    left = int(index.searchsorted(start, side="left"))
-    right = int(index.searchsorted(stop, side="left"))
-    return right > left
-
-
-def _reject_internal_gaps(index: pd.DatetimeIndex) -> list[dict[str, str]]:
-    allowed: list[dict[str, str]] = []
-    if len(index) < 2:
-        return allowed
-    previous = pd.Timestamp(index[0]).tz_convert("UTC")
-    for stamp in index[1:]:
-        current = pd.Timestamp(stamp).tz_convert("UTC")
-        delta = current - previous
-        if delta <= pd.Timedelta(minutes=1):
-            previous = current
-            continue
-        if delta <= NORMAL_DAILY_CLOSURE and previous.normalize() == current.normalize():
-            previous = current
-            continue
-        if delta <= NORMAL_DAILY_CLOSURE and delta <= pd.Timedelta(hours=2):
-            # Short overnight daily break that crosses midnight.
-            previous = current
-            continue
-        contained = _fully_contained_days(previous, current)
-        empty_contained = bool(contained) and all(not _day_has_bars(index, day) for day in contained)
-        if empty_contained and delta <= MAX_HOLIDAY_GAP and previous.normalize() != current.normalize():
-            allowed.append(
-                {
-                    "start": previous.isoformat(),
-                    "end": current.isoformat(),
-                    "duration": str(delta),
-                }
-            )
-            previous = current
-            continue
-        if delta > MAX_HOLIDAY_GAP:
-            raise ScopedInputError(
-                f"internal gap longer than 4 days: {previous} → {current} ({delta})"
-            )
-        raise ScopedInputError(
-            f"internal gap inside a trading day: {previous} → {current} ({delta})"
-        )
-    return allowed
 
 
 def _segment_clean(frame: pd.DataFrame, name: str) -> None:
@@ -195,6 +129,7 @@ def load_scoped_m1(
     bounds_path: Path,
     spec_path: Path,
     allow_synthetic: bool = False,
+    schedule: SessionSchedule | None = None,
 ) -> ScopedLoad:
     path = Path(path)
     if path.name == FULL_EXPORT_NAME:
@@ -316,14 +251,31 @@ def load_scoped_m1(
         )
     if last_bar >= cutoff or first_bar < expected_first:
         raise ScopedInputError("scoped span is outside the frozen bounds")
-    allowed_gaps = _reject_internal_gaps(frame.index)
-    print("allowed holiday-type gaps:")
+    active_schedule = schedule if schedule is not None else default_session_schedule()
+    if schedule is None:
+        if active_schedule.timezone_name != spec.server_timezone:
+            raise ScopedInputError(
+                "session schedule timezone does not match the configured broker timezone"
+            )
+        if active_schedule.dst_rule != spec.server_dst_rule:
+            raise ScopedInputError(
+                "session schedule DST rule does not match the configured broker DST rule"
+            )
+        if active_schedule.symbol != spec.symbol:
+            raise ScopedInputError(
+                "session schedule symbol does not match the configured symbol"
+            )
+    try:
+        allowed_gaps = reject_internal_gaps(frame.index, active_schedule)
+    except SessionGapError as exc:
+        raise ScopedInputError(str(exc)) from exc
+    print("accepted exceptional gaps:")
     if not allowed_gaps:
         print("  (none)")
     for gap in allowed_gaps:
-        print(f"  {gap['start']} → {gap['end']} duration={gap['duration']}")
         print(
-            f"warning: allowed holiday-type gap {gap['start']} → {gap['end']} duration={gap['duration']}"
+            f"accepted exceptional gap {gap['start']} → {gap['end']} "
+            f"duration={gap['duration']} source={gap['source']}"
         )
 
     return ScopedLoad(

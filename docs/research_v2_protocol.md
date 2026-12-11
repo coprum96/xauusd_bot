@@ -19,7 +19,19 @@ Both presets are labeled exploratory. Sensitivity checks are not candidates to r
 
 The command accepts an independently pre-scoped M1 file that ends strictly before the frozen `validation_end = 2026-07-15T21:00:00Z`. It reads the existing frozen split bounds and does not recompute or write them. It does not open the full export, and it does not run freeze or hold-out commands.
 
-A row at or after `validation_end` is rejected. It is not dropped. The loader verifies broker-timezone conversion, the scoped range, that the first converted bar equals frozen `data_first`, and that train and validation are both nonempty and clean. The validation segment must reach the expected end: the last scoped bar must lie within one trading-day gap of the frozen `validation_end`, and that tolerance is no more than the normal weekend gap. Internal gaps larger than a normal market closure are rejected. Only the scoped input checksum is recorded. News coverage is checked over the scoped test range using USD high-impact events, the same events used by the blackout. Incomplete relevant coverage, including gaps inside the range, is `INCONCLUSIVE`.
+A row at or after `validation_end` is rejected. It is not dropped. The loader verifies broker-timezone conversion, the scoped range, that the first converted bar equals frozen `data_first`, and that train and validation are both nonempty and clean. The validation segment must reach the expected end: the last scoped bar must lie within one trading-day gap of the frozen `validation_end`, and that tolerance is no more than the normal weekend gap. Only the scoped input checksum is recorded. News coverage is checked over the scoped test range using USD high-impact events, the same events used by the blackout. Incomplete relevant coverage, including gaps inside the range, is `INCONCLUSIVE`.
+
+### Internal gaps
+
+Between adjacent UTC bar opens, every missing minute from the previous open plus one minute up to, and excluding, the next open must be covered by documented closed sessions for the configured broker, platform and symbol.
+
+The v2 schedule records recurring daily and weekend breaks in the documented broker timezone, with DST handled by the server clock rule. Pepperstone MT5 XAUUSD hours are taken from the published metals schedule: Monday through Thursday 01:01–23:59, Friday 01:01–23:55, Saturday closed and Sunday closed, in server time. Server time is GMT+2 in US standard time and GMT+3 in US daylight time. The listed session end is the last open minute. The daily break therefore runs from the minute after that close until 01:01 on the next open day. Friday’s close joins the weekend closure through Monday 01:01. These recurring hours are the standing published session rule. Dated holiday closures are not copied from that standing rule or from another year.
+
+Dated exceptions are UTC intervals with a reason and a source. Each interval is half-open: the start is inclusive and the end is exclusive. Adjacent or overlapping closed intervals may combine. An uncovered minute is never bridged by intervals on either side.
+
+A gap longer than four days is rejected. Rejection reports the gap endpoints and the first uncovered UTC minute. An accepted exceptional gap is logged with its endpoints, duration and source.
+
+Historical closures are not inferred from CSV endpoints, from another broker, or from another year. Pepperstone MT5 XAUUSD Christmas 2024 hours could not be verified from a Pepperstone source for that year. The December 2026 Pepperstone holiday table and other brokers’ 2024 schedules are not used as evidence for 2024. The Christmas 2024 exception is unset. Other dated holidays in the scoped range are also unset until Pepperstone hours for that broker, platform, symbol and year are verified.
 
 ## Shared rules
 
@@ -84,3 +96,4 @@ This task runs synthetic fixtures only and makes no performance claim.
 ## Changelog
 
 - 2026-12-11: Amendment. London entry cutoff is 10:00, strictly before. Flatten stays 11:00. Reason: the protocol JSON had recorded the London entry cutoff as 11:00, which is the flatten time, while fills must occur strictly before 10:00 Europe/London.
+- 2026-12-11: Amendment. Scoped M1 internal gaps require documented closure coverage for every missing minute. The empty-day rule and the blanket two-hour tolerance are replaced. The four-day hard cap stays. Christmas 2024 remains unset because Pepperstone MT5 XAUUSD hours for that date could not be verified. Reason: holiday gaps must match documented closed sessions rather than an empty-calendar-day heuristic.

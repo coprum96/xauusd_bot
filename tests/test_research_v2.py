@@ -522,7 +522,13 @@ def test_scoped_loader_rejects_post_cutoff_and_full_export(tmp_path: Path):
     stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     good = tmp_path / "scoped.csv"
     _server_csv(good, stamps)
-    loaded = load_scoped_m1(good, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    loaded = load_scoped_m1(
+        good,
+        bounds_path=bounds,
+        spec_path=spec,
+        allow_synthetic=True,
+        schedule=_continuous_fixture_schedule(),
+    )
     assert loaded.first_bar == first
     assert loaded.train_rows > 0 and loaded.validation_rows > 0
     assert loaded.frame.index[-1] < pd.Timestamp("2026-07-15 21:00", tz="UTC")
@@ -558,7 +564,13 @@ def test_summer_broker_conversion(tmp_path: Path):
     stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     path = tmp_path / "scoped_summer.csv"
     _server_csv(path, stamps, summer=True)
-    loaded = load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    loaded = load_scoped_m1(
+        path,
+        bounds_path=bounds,
+        spec_path=spec,
+        allow_synthetic=True,
+        schedule=_continuous_fixture_schedule(),
+    )
     assert list(loaded.frame.index) == stamps
 
 
@@ -585,7 +597,13 @@ def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
     first = pd.Timestamp("2026-01-12 00:00", tz="UTC")
     train_end = pd.Timestamp("2026-01-13 00:00", tz="UTC")
     _bounds(bounds, first, train_end)
-    stamps = _continuous_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"))
+    from xauusd_research.research_v2.session_schedule import default_session_schedule
+
+    stamps = _open_stamps(first, pd.Timestamp("2026-07-15 20:59", tz="UTC"), default_session_schedule())
+    if stamps[0] != first:
+        stamps.insert(0, first)
+    if stamps[-1] != pd.Timestamp("2026-07-15 20:59", tz="UTC"):
+        stamps.append(pd.Timestamp("2026-07-15 20:59", tz="UTC"))
     csv_path = tmp_path / "scoped_cli.csv"
     _server_csv(csv_path, stamps)
     news.write_text(
@@ -867,7 +885,70 @@ def test_loader_rejects_validation_end_beyond_one_trading_day(tmp_path: Path):
         load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
 
 
-def test_loader_allows_christmas_type_gap_with_warning(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def _continuous_fixture_schedule(exceptions=()):
+    from xauusd_research.research_v2.session_schedule import DatedException, SessionSchedule
+
+    return SessionSchedule(
+        broker="SyntheticBroker",
+        platform="MT5",
+        symbol="XAUUSD",
+        timezone_name="UTC",
+        dst_rule="none",
+        session_open="00:00",
+        weekday_session_end="23:59",
+        friday_session_end="23:59",
+        exceptions=tuple(exceptions),
+        hours_source="synthetic fixture schedule",
+    )
+
+
+def _broker_fixture_schedule(exceptions=()):
+    from xauusd_research.research_v2.session_schedule import SessionSchedule
+
+    return SessionSchedule(
+        broker="SyntheticBroker",
+        platform="MT5",
+        symbol="XAUUSD",
+        timezone_name="Etc/GMT-2",
+        dst_rule="US",
+        session_open="01:01",
+        weekday_session_end="23:59",
+        friday_session_end="23:55",
+        exceptions=tuple(exceptions),
+        hours_source="synthetic fixture schedule",
+    )
+
+
+def _exception(start: str, end: str, reason: str, source: str):
+    from xauusd_research.research_v2.session_schedule import DatedException
+
+    return DatedException(
+        start_utc=pd.Timestamp(start),
+        end_utc=pd.Timestamp(end),
+        reason=reason,
+        source=source,
+    )
+
+
+def _open_stamps(start: pd.Timestamp, end: pd.Timestamp, schedule) -> list[pd.Timestamp]:
+    from xauusd_research.research_v2.session_schedule import recurring_closed
+
+    stamps = []
+    cursor = start
+    while cursor <= end:
+        if not recurring_closed(cursor, schedule):
+            stamps.append(cursor)
+        cursor = cursor + pd.Timedelta(minutes=1)
+    return stamps
+
+
+def _index(stamps: list[pd.Timestamp]) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(stamps)
+
+
+def test_documented_synthetic_holiday_gap_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from xauusd_research.research_v2.session_schedule import reject_internal_gaps
+
     spec = tmp_path / "spec.json"
     bounds = tmp_path / "bounds.json"
     _write_spec(spec)
@@ -877,16 +958,220 @@ def test_loader_allows_christmas_type_gap_with_warning(tmp_path: Path, capsys: p
     gap_start = pd.Timestamp("2026-02-24 20:45", tz="UTC")
     gap_end = pd.Timestamp("2026-02-26 01:01", tz="UTC")
     stamps = [ts for ts in stamps if ts <= gap_start or ts >= gap_end]
-    path = tmp_path / "christmas_gap.csv"
+    holiday = _exception(
+        "2026-02-24T20:46:00Z",
+        "2026-02-26T01:01:00Z",
+        "synthetic holiday closure",
+        "synthetic://holiday-fixture",
+    )
+    schedule = _continuous_fixture_schedule((holiday,))
+    path = tmp_path / "documented_holiday_gap.csv"
     _server_csv(path, stamps)
-    loaded = load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    loaded = load_scoped_m1(
+        path, bounds_path=bounds, spec_path=spec, allow_synthetic=True, schedule=schedule
+    )
     assert loaded.first_bar == first
     out = capsys.readouterr().out
-    assert "allowed holiday-type gaps:" in out
-    assert gap_start.isoformat() in out
-    assert gap_end.isoformat() in out
+    assert "accepted exceptional gap" in out
+    assert str(gap_start) in out or gap_start.isoformat() in out
+    assert str(gap_end) in out or gap_end.isoformat() in out
     assert "duration=" in out
-    assert "warning: allowed holiday-type gap" in out
+    assert "synthetic://holiday-fixture" in out
+    accepted = reject_internal_gaps(_index(stamps), schedule)
+    assert accepted
+    assert accepted[0]["source"] == "synthetic://holiday-fixture"
+
+
+def test_missing_minute_just_outside_holiday_start_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    holiday = _exception(
+        "2026-02-24T20:46:00Z",
+        "2026-02-26T01:01:00Z",
+        "synthetic holiday closure",
+        "synthetic://holiday-fixture",
+    )
+    schedule = _continuous_fixture_schedule((holiday,))
+    stamps = [
+        pd.Timestamp("2026-02-24 20:43", tz="UTC"),
+        pd.Timestamp("2026-02-24 20:44", tz="UTC"),
+        pd.Timestamp("2026-02-26 01:01", tz="UTC"),
+        pd.Timestamp("2026-02-26 01:02", tz="UTC"),
+    ]
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index(stamps), schedule)
+    message = str(caught.value)
+    assert "2026-02-24 20:45:00+00:00" in message
+    assert "2026-02-24 20:44:00+00:00" in message
+    assert "2026-02-26 01:01:00+00:00" in message
+
+
+def test_missing_minute_just_outside_holiday_end_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    holiday = _exception(
+        "2026-02-24T20:46:00Z",
+        "2026-02-26T01:01:00Z",
+        "synthetic holiday closure",
+        "synthetic://holiday-fixture",
+    )
+    schedule = _continuous_fixture_schedule((holiday,))
+    stamps = [
+        pd.Timestamp("2026-02-24 20:44", tz="UTC"),
+        pd.Timestamp("2026-02-24 20:45", tz="UTC"),
+        pd.Timestamp("2026-02-26 01:02", tz="UTC"),
+        pd.Timestamp("2026-02-26 01:03", tz="UTC"),
+    ]
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index(stamps), schedule)
+    message = str(caught.value)
+    assert "2026-02-26 01:01:00+00:00" in message
+    assert "2026-02-24 20:45:00+00:00" in message
+    assert "2026-02-26 01:02:00+00:00" in message
+
+
+def test_119_minute_trading_session_hole_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    schedule = _continuous_fixture_schedule()
+    start = pd.Timestamp("2026-02-24 10:00", tz="UTC")
+    stamps = [start, start + pd.Timedelta(minutes=120)]
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index(stamps), schedule)
+    message = str(caught.value)
+    assert "2026-02-24 10:01:00+00:00" in message
+    assert str(start) in message
+    assert str(start + pd.Timedelta(minutes=120)) in message
+
+
+def test_unscheduled_tuesday_to_thursday_outage_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    schedule = _continuous_fixture_schedule()
+    start = pd.Timestamp("2026-03-03 12:00", tz="UTC")
+    end = pd.Timestamp("2026-03-05 12:00", tz="UTC")
+    stamps = [start, end]
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index(stamps), schedule)
+    message = str(caught.value)
+    assert "2026-03-03 12:01:00+00:00" in message
+    assert str(start) in message
+    assert str(end) in message
+
+
+def test_regular_daily_and_weekend_gaps_across_dst():
+    from xauusd_research.research_v2.session_schedule import reject_internal_gaps
+
+    schedule = _broker_fixture_schedule()
+    windows = [
+        (pd.Timestamp("2026-01-13 12:00", tz="UTC"), pd.Timestamp("2026-01-15 12:00", tz="UTC")),
+        (pd.Timestamp("2026-01-16 12:00", tz="UTC"), pd.Timestamp("2026-01-19 12:00", tz="UTC")),
+        (pd.Timestamp("2026-07-07 12:00", tz="UTC"), pd.Timestamp("2026-07-09 12:00", tz="UTC")),
+        (pd.Timestamp("2026-07-10 12:00", tz="UTC"), pd.Timestamp("2026-07-13 12:00", tz="UTC")),
+        (pd.Timestamp("2026-03-06 12:00", tz="UTC"), pd.Timestamp("2026-03-09 12:00", tz="UTC")),
+        (pd.Timestamp("2026-10-30 12:00", tz="UTC"), pd.Timestamp("2026-11-02 12:00", tz="UTC")),
+    ]
+    for start, end in windows:
+        stamps = _open_stamps(start, end, schedule)
+        assert not stamps or stamps[0] == start
+        reject_internal_gaps(_index(stamps), schedule)
+
+    from xauusd_research.research_v2.session_schedule import recurring_closed
+
+    # Independent UTC boundaries for the documented server-time session.
+    assert not recurring_closed(pd.Timestamp("2026-01-09 21:55", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-01-09 21:56", tz="UTC"), schedule)
+    assert not recurring_closed(pd.Timestamp("2026-01-11 23:01", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-01-11 23:00", tz="UTC"), schedule)
+    assert not recurring_closed(pd.Timestamp("2026-07-10 20:55", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-07-10 20:56", tz="UTC"), schedule)
+    assert not recurring_closed(pd.Timestamp("2026-07-12 22:01", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-07-12 22:00", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-03-08 22:00", tz="UTC"), schedule)
+    assert not recurring_closed(pd.Timestamp("2026-03-08 22:01", tz="UTC"), schedule)
+    assert recurring_closed(pd.Timestamp("2026-11-01 23:00", tz="UTC"), schedule)
+    assert not recurring_closed(pd.Timestamp("2026-11-01 23:01", tz="UTC"), schedule)
+
+
+def test_joined_windows_pass_only_with_full_coverage():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    stamps = [
+        pd.Timestamp("2026-02-24 20:44", tz="UTC"),
+        pd.Timestamp("2026-02-24 20:45", tz="UTC"),
+        pd.Timestamp("2026-02-25 12:00", tz="UTC"),
+    ]
+    left = _exception(
+        "2026-02-24T20:46:00Z",
+        "2026-02-25T06:00:00Z",
+        "synthetic holiday left",
+        "synthetic://join-left",
+    )
+    adjacent = _exception(
+        "2026-02-25T06:00:00Z",
+        "2026-02-25T12:00:00Z",
+        "synthetic holiday right",
+        "synthetic://join-right",
+    )
+    overlapping = _exception(
+        "2026-02-25T05:30:00Z",
+        "2026-02-25T12:00:00Z",
+        "synthetic holiday overlap",
+        "synthetic://join-overlap",
+    )
+    separated = _exception(
+        "2026-02-25T06:01:00Z",
+        "2026-02-25T12:00:00Z",
+        "synthetic holiday separated",
+        "synthetic://join-separated",
+    )
+    adjacent_ok = reject_internal_gaps(_index(stamps), _continuous_fixture_schedule((left, adjacent)))
+    assert adjacent_ok
+    overlap_ok = reject_internal_gaps(_index(stamps), _continuous_fixture_schedule((left, overlapping)))
+    assert overlap_ok
+    with pytest.raises(SessionGapError, match="first uncovered UTC minute") as caught:
+        reject_internal_gaps(_index(stamps), _continuous_fixture_schedule((left, separated)))
+    assert "2026-02-25 06:00:00+00:00" in str(caught.value)
+
+
+def test_gap_over_four_days_fails():
+    from xauusd_research.research_v2.session_schedule import SessionGapError, reject_internal_gaps
+
+    start = pd.Timestamp("2026-03-02 10:00", tz="UTC")
+    end = start + pd.Timedelta(days=4, minutes=1)
+    cover = _exception(
+        (start + pd.Timedelta(minutes=1)).isoformat(),
+        end.isoformat(),
+        "synthetic long closure",
+        "synthetic://long-closure",
+    )
+    schedule = _continuous_fixture_schedule((cover,))
+    with pytest.raises(SessionGapError, match="4 days") as caught:
+        reject_internal_gaps(_index([start, end]), schedule)
+    message = str(caught.value)
+    assert str(start) in message
+    assert str(end) in message
+
+
+def test_default_schedule_leaves_christmas_2024_exception_unset():
+    from xauusd_research.research_v2.session_schedule import default_session_schedule
+
+    schedule = default_session_schedule()
+    assert schedule.broker == "Pepperstone"
+    assert schedule.platform == "MT5"
+    assert schedule.symbol == "XAUUSD"
+    assert schedule.exceptions == ()
+    assert not any("2024-12-24" in str(exc.start_utc) for exc in schedule.exceptions)
+
+
+def test_protocol_documents_closure_coverage_rule():
+    root = Path(__file__).resolve().parents[1]
+    doc = (root / "docs" / "research_v2_protocol.md").read_text(encoding="utf-8")
+    assert "documented closed sessions" in doc
+    assert "first uncovered UTC minute" in doc
+    assert "four-day" in doc or "4 days" in doc
+    assert "Christmas 2024" in doc
+    assert "unset" in doc.lower()
 
 
 def test_loader_rejects_half_trading_day_gap(tmp_path: Path):
@@ -901,8 +1186,14 @@ def test_loader_rejects_half_trading_day_gap(tmp_path: Path):
     stamps = [ts for ts in stamps if not (gap_start <= ts < gap_end)]
     path = tmp_path / "half_day_gap.csv"
     _server_csv(path, stamps)
-    with pytest.raises(ScopedInputError, match="trading day|gap"):
-        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    with pytest.raises(ScopedInputError, match="first uncovered UTC minute"):
+        load_scoped_m1(
+            path,
+            bounds_path=bounds,
+            spec_path=spec,
+            allow_synthetic=True,
+            schedule=_continuous_fixture_schedule(),
+        )
 
 
 def test_loader_rejects_five_day_gap(tmp_path: Path):
@@ -917,8 +1208,14 @@ def test_loader_rejects_five_day_gap(tmp_path: Path):
     stamps = [ts for ts in stamps if not (gap_start <= ts < gap_end)]
     path = tmp_path / "five_day_gap.csv"
     _server_csv(path, stamps)
-    with pytest.raises(ScopedInputError, match="4 days|gap"):
-        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    with pytest.raises(ScopedInputError, match="4 days"):
+        load_scoped_m1(
+            path,
+            bounds_path=bounds,
+            spec_path=spec,
+            allow_synthetic=True,
+            schedule=_continuous_fixture_schedule(),
+        )
 
 
 def test_loader_rejects_internal_gap_larger_than_market_closure(tmp_path: Path):
@@ -933,8 +1230,14 @@ def test_loader_rejects_internal_gap_larger_than_market_closure(tmp_path: Path):
     stamps = [ts for ts in stamps if not (gap_start <= ts < gap_end)]
     path = tmp_path / "internal_gap.csv"
     _server_csv(path, stamps)
-    with pytest.raises(ScopedInputError, match="gap"):
-        load_scoped_m1(path, bounds_path=bounds, spec_path=spec, allow_synthetic=True)
+    with pytest.raises(ScopedInputError, match="first uncovered UTC minute"):
+        load_scoped_m1(
+            path,
+            bounds_path=bounds,
+            spec_path=spec,
+            allow_synthetic=True,
+            schedule=_continuous_fixture_schedule(),
+        )
 
 
 def test_news_coverage_uses_usd_high_impact_only(tmp_path: Path):

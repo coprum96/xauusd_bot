@@ -126,7 +126,8 @@
       "expected first bar equals frozen data_first",
       "train and validation segments are nonempty and clean"
     ],
-    "news_coverage": "scoped test range"
+    "news_coverage": "scoped test range",
+    "internal_gaps": "every missing UTC minute between adjacent bar opens must be covered by documented closed sessions; dated exceptions are half-open UTC intervals; gaps longer than four days are rejected"
   },
   "outputs": {
     "reports": "reports/research_v2",
@@ -139,6 +140,11 @@
       "date": "2026-12-11",
       "amendment": "London entry cutoff set to 10:00, strictly before; flatten remains 11:00.",
       "reason": "The protocol JSON recorded the London entry cutoff as 11:00, which is the flatten time. Entry fills must occur strictly before 10:00 Europe/London, separate from the 11:00 flatten."
+    },
+    {
+      "date": "2026-12-11",
+      "amendment": "Scoped M1 internal gaps require documented closure coverage. Christmas 2024 exception remains unset.",
+      "reason": "The empty-day rule and blanket two-hour tolerance do not prove that every missing minute belongs to a documented closed session."
     }
   ]
 }
