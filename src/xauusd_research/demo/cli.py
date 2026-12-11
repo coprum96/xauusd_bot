@@ -1,0 +1,117 @@
+"""CLI for gold demo preflight and demo-run. Default is no-send."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from xauusd_research.config import Paths
+from xauusd_research.demo.errors import DemoError
+from xauusd_research.demo.preflight import run_preflight
+from xauusd_research.demo.risk_config import SCHEMA
+from xauusd_research.demo.runner import GoldDemoRunner
+from xauusd_research.demo.terminal import Mt5Terminal
+from xauusd_research.news import load_news_calendar
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="xauusd-demo", description="XAUUSD demo preflight and demo-run")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pre = sub.add_parser("preflight", help="Read-only DEMO account, symbol, spec, and quote checks")
+    pre.add_argument("--symbol", default="XAUUSD")
+    pre.add_argument("--max-quote-age-seconds", type=float, required=True)
+
+    run = sub.add_parser("demo-run", help="Evaluate gold presets. Orders stay off unless opted in.")
+    run.add_argument("--preset", choices=["london_sweep_reclaim", "ny_compressed_orb_retest"], required=True)
+    run.add_argument("--max-quote-age-seconds", type=float, required=True)
+    run.add_argument("--enable-demo-orders", action="store_true", help="Explicit opt-in for DEMO orders")
+    run.add_argument("--risk-config", type=Path, default=None)
+    run.add_argument("--once", action="store_true", help="Run a single evaluation cycle")
+    run.add_argument("--print-schema", action="store_true")
+
+    schema = sub.add_parser("risk-schema", help="Print the gold risk config schema")
+    schema.add_argument("--unused", action="store_true", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "risk-schema":
+        print(json.dumps(SCHEMA, indent=2))
+        return 0
+    root = Paths().root
+    terminal = Mt5Terminal()
+    try:
+        terminal.attach()
+        now = pd.Timestamp.now(tz="UTC")
+        if args.command == "preflight":
+            report = run_preflight(
+                terminal,
+                now=now,
+                max_quote_age_seconds=args.max_quote_age_seconds,
+                symbol=args.symbol,
+            )
+            print(
+                json.dumps(
+                    {
+                        "login": report.login,
+                        "server": report.server,
+                        "trade_mode": report.trade_mode,
+                        "symbol": report.symbol,
+                        "digits": report.spec.digits,
+                        "point": report.spec.point,
+                        "tick_size": report.spec.tick_size,
+                        "contract_size": report.spec.contract_size,
+                        "bid": report.quote.bid,
+                        "ask": report.quote.ask,
+                        "quote_age_seconds": report.quote.age_seconds,
+                        "orders_sent": 0,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        news_path = Paths().news_csv
+        if not news_path.is_file():
+            raise DemoError(f"news calendar missing: {news_path}")
+        news = load_news_calendar(news_path)
+        if news.coverage_warning or not news.events:
+            raise DemoError("news calendar is missing or empty")
+        runner = GoldDemoRunner(
+            terminal,
+            root=root,
+            now=now,
+            max_quote_age_seconds=args.max_quote_age_seconds,
+            preset=args.preset,
+            enable_demo_orders=bool(args.enable_demo_orders),
+            risk_config_path=args.risk_config,
+            news=news,
+        )
+        result = runner.run_once()
+        print(
+            json.dumps(
+                {
+                    "sent": result.sent,
+                    "closed": result.closed,
+                    "modified": result.modified,
+                    "skipped": result.skipped,
+                    "enable_demo_orders": bool(args.enable_demo_orders),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    except DemoError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        terminal.shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

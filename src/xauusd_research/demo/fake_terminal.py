@@ -1,0 +1,152 @@
+"""In-memory MT5 stand-in for synthetic guard and reconciliation tests."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+from xauusd_research.demo.constants import (
+    ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+    ACCOUNT_TRADE_MODE_DEMO,
+    GOLD_MAGIC,
+    GOLD_SYMBOL,
+    REQUIRED_SERVER,
+    TRADE_RETCODE_DONE,
+)
+
+
+def _ns(**kwargs: Any) -> SimpleNamespace:
+    return SimpleNamespace(**kwargs)
+
+
+class FakeTerminal:
+    TIMEFRAME_M1 = 1
+
+    def __init__(self) -> None:
+        self.account = _ns(
+            login=1001,
+            trade_mode=ACCOUNT_TRADE_MODE_DEMO,
+            server=REQUIRED_SERVER,
+            balance=10000.0,
+            equity=10000.0,
+            margin_mode=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+            company="Pepperstone",
+        )
+        self.symbol = _ns(
+            name=GOLD_SYMBOL,
+            digits=2,
+            point=0.01,
+            trade_tick_size=0.01,
+            trade_tick_value=1.0,
+            trade_contract_size=100.0,
+            volume_min=0.01,
+            volume_step=0.01,
+            volume_max=50.0,
+            trade_stops_level=0.0,
+        )
+        self.tick = _ns(bid=2000.0, ask=2000.30, time=0, last=2000.0)
+        self.rates: list[dict[str, Any]] = []
+        self.positions: list[SimpleNamespace] = []
+        self.orders: list[SimpleNamespace] = []
+        self.deals: list[SimpleNamespace] = []
+        self.mutations: list[dict[str, Any]] = []
+        self.login_calls = 0
+        self.settings_changes = 0
+        self.next_ticket = 5000
+        self.send_mode = "success"
+        self.send_result: Any = None
+        self.initialized = False
+
+    def initialize(self, **kwargs: Any) -> bool:
+        if "login" in kwargs or "password" in kwargs or "server" in kwargs:
+            self.login_calls += 1
+        self.initialized = True
+        return True
+
+    def login(self, *args: Any, **kwargs: Any) -> bool:
+        self.login_calls += 1
+        return True
+
+    def account_info(self) -> Any:
+        return self.account
+
+    def symbol_info(self, symbol: str) -> Any:
+        if symbol != self.symbol.name and symbol != GOLD_SYMBOL:
+            return None
+        if symbol != GOLD_SYMBOL:
+            return None
+        return self.symbol
+
+    def symbol_info_tick(self, symbol: str) -> Any:
+        if symbol != GOLD_SYMBOL:
+            return None
+        return self.tick
+
+    def copy_rates_from_pos(self, symbol: str, timeframe: int, start: int, count: int) -> Any:
+        if symbol != GOLD_SYMBOL:
+            return None
+        return list(self.rates[-count:])
+
+    def positions_get(self, symbol: str | None = None) -> Any:
+        if symbol is None:
+            return list(self.positions)
+        return [pos for pos in self.positions if pos.symbol == symbol]
+
+    def orders_get(self, symbol: str | None = None) -> Any:
+        if symbol is None:
+            return list(self.orders)
+        return [order for order in self.orders if order.symbol == symbol]
+
+    def history_deals_get(self, *args: Any, **kwargs: Any) -> Any:
+        return list(self.deals)
+
+    def order_send(self, request: dict[str, Any]) -> Any:
+        self.mutations.append(dict(request))
+        if self.send_mode == "none":
+            return None
+        if self.send_mode == "reject":
+            return _ns(retcode=10006, comment="rejected", order=0, price=0.0, deal=0)
+        if self.send_mode == "unknown":
+            return _ns(retcode=10012, comment="timeout", order=0, price=0.0, deal=0)
+        if self.send_mode == "exception":
+            raise TimeoutError("order_send timed out")
+        action = int(request.get("action", 0))
+        if action == 6:
+            ticket = int(request["position"])
+            for pos in self.positions:
+                if int(pos.ticket) == ticket:
+                    pos.sl = float(request.get("sl", pos.sl))
+                    pos.tp = float(request.get("tp", pos.tp))
+            return _ns(retcode=TRADE_RETCODE_DONE, comment="done", order=ticket, price=0.0, deal=0)
+        if action == 1 or "type" in request:
+            if "position" in request and request.get("type") is not None and request.get("volume"):
+                ticket = int(request["position"])
+                self.positions = [pos for pos in self.positions if int(pos.ticket) != ticket]
+                return _ns(retcode=TRADE_RETCODE_DONE, comment="done", order=ticket, price=request.get("price", 0.0), deal=ticket)
+        ticket = self.next_ticket
+        self.next_ticket += 1
+        direction_buy = int(request.get("type", 0)) == 0
+        self.positions.append(
+            _ns(
+                ticket=ticket,
+                symbol=str(request.get("symbol")),
+                magic=int(request.get("magic", GOLD_MAGIC)),
+                volume=float(request.get("volume", 0.0)),
+                price_open=float(request.get("price", 0.0)),
+                sl=float(request.get("sl", 0.0)),
+                tp=float(request.get("tp", 0.0)),
+                type=0 if direction_buy else 1,
+                comment=str(request.get("comment", "")),
+                time=int(self.tick.time or 0),
+            )
+        )
+        return _ns(
+            retcode=TRADE_RETCODE_DONE,
+            comment="done",
+            order=ticket,
+            price=float(request.get("price", 0.0)),
+            deal=ticket,
+        )
+
+    def shutdown(self) -> None:
+        self.initialized = False

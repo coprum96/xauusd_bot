@@ -21,6 +21,9 @@ data/*
 # Runtime / research outputs (state/ is tracked: variants + holdout lock)
 logs/*
 !logs/.gitkeep
+logs/xauusd_demo/
+state/xauusd_demo/
+config/demo/xauusd_risk.json
 reports/*
 !reports/.gitkeep
 !reports/.gitkeep_tree

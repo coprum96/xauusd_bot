@@ -1,0 +1,6 @@
+{
+  "risk_per_trade_pct": "FILL_GOLD_RISK",
+  "max_concurrent_exposure_lots": "FILL_GOLD_EXPOSURE",
+  "max_daily_loss_usd": "FILL_GOLD_DAILY_LOSS",
+  "max_trades_per_day": "FILL_GOLD_MAX_TRADES"
+}
