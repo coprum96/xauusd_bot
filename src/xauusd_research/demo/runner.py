@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
+import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
+
+logger = logging.getLogger("xauusd_research.demo")
 
 from xauusd_research.config import ResearchDefaults
 from xauusd_research.costs import expanding_typical_spread, typical_spread_at
@@ -85,6 +88,7 @@ TRADE_ACTION_SLTP = 6
 ORDER_TYPE_BUY = 0
 ORDER_TYPE_SELL = 1
 POLL_INTERVAL_SECONDS = 1.0
+STATUS_EVERY_SECONDS = 60.0
 
 
 @dataclass
@@ -170,10 +174,36 @@ class GoldDemoRunner:
         self.cycles_run = 0
         self._risk_blocked = False
         self._risk_loaded = False
+        self._last_status_monotonic = 0.0
         self._tg = notifier if notifier is not None else TelegramNotifier(load_telegram_config())
 
     def request_stop(self) -> None:
         self._stop = True
+
+    def _status(self, result: CycleResult, *, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        interesting = bool(result.sent or result.closed or result.modified or result.skipped or result.notes)
+        due = (now_mono - self._last_status_monotonic) >= STATUS_EVERY_SECONDS
+        if not force and not interesting and not due:
+            return
+        self._last_status_monotonic = now_mono
+        open_n = len(self.state.reconciled)
+        risk = self.risk
+        logger.info(
+            "alive utc=%s israel=%s orders=%s open=%d day_trades=%d/%s day_R=%+.2f "
+            "sent=%d closed=%d modified=%d skipped=%s",
+            self.now.isoformat(),
+            utc_to_israel(self.now).strftime("%Y-%m-%d %H:%M"),
+            "ON" if self.enable_demo_orders else "OFF",
+            open_n,
+            int(self.state.trades),
+            risk.max_trades_per_day if risk is not None else "?",
+            float(self.state.realized_r or 0.0),
+            result.sent,
+            result.closed,
+            result.modified,
+            ",".join(result.skipped[:6]) if result.skipped else "-",
+        )
 
     def run_once(self, *, acquire_lock: bool = True) -> CycleResult:
         if acquire_lock:
@@ -195,6 +225,13 @@ class GoldDemoRunner:
         if acquire_lock:
             self.lock.acquire()
         last = CycleResult(True, 0, 0, 0, [])
+        logger.info(
+            "demo-run start presets=%s orders=%s news=%s risk=%s",
+            select_presets(self.preset),
+            "ON" if self.enable_demo_orders else "OFF",
+            self.live_news_path,
+            self.risk_config_path,
+        )
         try:
             try:
                 while not self._stop:
@@ -202,15 +239,19 @@ class GoldDemoRunner:
                         self.now = require_aware_utc(self.now_fn())
                     try:
                         last = self._cycle()
+                        self._status(last, force=self.cycles_run == 0)
                     except (QuoteError, ClockError) as exc:
                         self._log(None, "quote", str(exc))
                         last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                        logger.warning("quote/clock: %s", exc)
                     except RiskConfigError as exc:
                         self._log(None, "risk_config", str(exc))
                         last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                        logger.warning("risk_config: %s", exc)
                     except PreflightError as exc:
                         if self._reconnect(exc):
                             last = CycleResult(False, 0, 0, 0, [], [str(exc)])
+                            logger.warning("preflight reconnect: %s", exc)
                         else:
                             raise
                     self.cycles_run += 1
@@ -346,9 +387,15 @@ class GoldDemoRunner:
                 decision = self._consider_setup(setup, m1, report.spec, balance, report.quote.bid, report.quote.ask)
                 if decision == "sent":
                     sent += 1
+                    logger.info("ENTRY sent preset=%s direction=%s", setup.preset, setup.direction)
                 elif decision:
                     skipped.append(decision)
                     self._log(setup, "skip", decision)
+                    logger.info("skip preset=%s reason=%s", setup.preset, decision)
+        if closed:
+            logger.info("managed closes=%d", closed)
+        if modified:
+            logger.info("stop/TP modifies=%d", modified)
         save_state(self.state_path, self.state)
         return CycleResult(True, sent, closed, modified, skipped, notes)
 

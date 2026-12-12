@@ -122,13 +122,13 @@ def load_risk_config(path: Path | None) -> GoldRiskConfig:
     return parse_risk_config(raw)
 
 
-def ensure_risk_config(path: Path, *, defaults_path: Path) -> GoldRiskConfig:
-    """Create ``path`` from tracked defaults when missing, then load and validate."""
+def ensure_risk_config(path: Path, *, defaults_path: Path, force: bool = False) -> GoldRiskConfig:
+    """Create ``path`` from tracked defaults when missing (or always if ``force``)."""
     target = Path(path)
-    if not target.is_file():
-        source = Path(defaults_path)
-        if not source.is_file():
-            raise RiskConfigError(f"gold risk defaults not found: {source}")
+    source = Path(defaults_path)
+    if not source.is_file():
+        raise RiskConfigError(f"gold risk defaults not found: {source}")
+    if force or not target.is_file():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     return load_risk_config(target)

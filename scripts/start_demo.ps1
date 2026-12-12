@@ -38,8 +38,8 @@ if (-not $SkipTelegramCheck) {
     Invoke-Demo @("check-telegram")
 }
 
-Write-Host "ensuring gold risk config..."
-Invoke-Demo @("ensure-risk")
+Write-Host "ensuring gold risk config (force from defaults)..."
+Invoke-Demo @("ensure-risk", "--force")
 
 Write-Host "preparing live USD high-impact news coverage..."
 Invoke-Demo @("prepare-live-news")

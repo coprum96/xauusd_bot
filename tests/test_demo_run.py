@@ -2250,10 +2250,10 @@ def test_ensure_risk_copies_defaults(tmp_path: Path):
     defaults.write_text(
         json.dumps(
             {
-                "risk_per_trade_pct": 0.5,
-                "max_concurrent_exposure_lots": 0.1,
-                "max_daily_loss_usd": 100,
-                "max_trades_per_day": 3,
+                "risk_per_trade_pct": 1.0,
+                "max_concurrent_exposure_lots": 0.5,
+                "max_daily_loss_usd": 1500,
+                "max_trades_per_day": 5,
             }
         ),
         encoding="utf-8",
@@ -2261,9 +2261,9 @@ def test_ensure_risk_copies_defaults(tmp_path: Path):
     target = tmp_path / "nested" / "xauusd_risk.json"
     risk = ensure_risk_config(target, defaults_path=defaults)
     assert target.is_file()
-    assert risk.risk_per_trade_pct == 0.5
-    assert risk.max_trades_per_day == 3
-    # second call keeps existing file
+    assert risk.risk_per_trade_pct == 1.0
+    assert risk.max_trades_per_day == 5
+    # second call keeps existing file unless force=True
     target.write_text(
         json.dumps(
             {
@@ -2277,6 +2277,9 @@ def test_ensure_risk_copies_defaults(tmp_path: Path):
     )
     again = ensure_risk_config(target, defaults_path=defaults)
     assert again.risk_per_trade_pct == 0.25
+    forced = ensure_risk_config(target, defaults_path=defaults, force=True)
+    assert forced.max_daily_loss_usd == 1500
+    assert forced.max_trades_per_day == 5
 
 
 def test_cli_prepare_live_news_and_ensure_risk(tmp_path: Path):

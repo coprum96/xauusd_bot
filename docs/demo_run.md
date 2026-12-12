@@ -102,10 +102,12 @@ Tracked defaults: `config/demo/xauusd_risk.defaults.json`
 
 | Field | Default |
 | --- | --- |
-| `risk_per_trade_pct` | 0.5 |
-| `max_concurrent_exposure_lots` | 0.1 |
-| `max_daily_loss_usd` | 100 |
-| `max_trades_per_day` | 3 |
+| `risk_per_trade_pct` | 1.0 |
+| `max_concurrent_exposure_lots` | 0.5 |
+| `max_daily_loss_usd` | 1500 |
+| `max_trades_per_day` | 5 |
+
+`start_demo` runs `ensure-risk --force`, so local `xauusd_risk.json` is refreshed from these defaults on each start.
 
 `ensure-risk` copies defaults into git-ignored `config/demo/xauusd_risk.json` when missing, then validates. Placeholder example cannot enable orders. Edit the local risk file if you need different DEMO limits. The USD daily loss cap requires a USD account.
 

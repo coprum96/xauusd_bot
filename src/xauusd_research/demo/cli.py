@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -85,6 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ensure.add_argument("--path", type=Path, default=None)
     ensure.add_argument("--defaults", type=Path, default=None)
+    ensure.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite local risk.json from tracked defaults",
+    )
 
     schema = sub.add_parser("risk-schema", help="Print the gold risk config schema")
     schema.add_argument("--unused", action="store_true", help=argparse.SUPPRESS)
@@ -151,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         path = args.path if args.path is not None else root / RISK_RELATIVE
         defaults = args.defaults if args.defaults is not None else root / RISK_DEFAULTS_RELATIVE
         try:
-            risk = ensure_risk_config(path, defaults_path=defaults)
+            risk = ensure_risk_config(path, defaults_path=defaults, force=bool(args.force))
         except RiskConfigError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -183,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(preflight_payload(report), indent=2))
             return 0
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+            force=True,
+        )
         maybe_load_dotenv(root)
         live_news = args.live_news if args.live_news is not None else root / LIVE_NEWS_RELATIVE
         risk_path = args.risk_config
