@@ -41,9 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--preset",
         action="append",
-        choices=["london_sweep_reclaim", "ny_compressed_orb_retest", "both"],
+        choices=[
+            "asia_tokyo_orb_retest",
+            "london_sweep_reclaim",
+            "ny_compressed_orb_retest",
+            "both",
+        ],
         required=True,
-        help="Select one preset, repeat for both, or pass both.",
+        help="Select one preset, repeat, or pass both (= all three sessions).",
     )
     run.add_argument("--max-quote-age-seconds", type=float, required=True)
     run.add_argument("--enable-demo-orders", action="store_true", help="Explicit opt-in for DEMO orders")

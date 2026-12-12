@@ -1,17 +1,18 @@
 # XAUUSD demo-run
 
-Exploratory **Pepperstone DEMO** runner for two gold-only research_v2 setups. Operator UX mirrors the GBPJPY `demo-run` one-command style. **Research PASS / freeze / hold-out are not claimed** for these presets.
+Exploratory **Pepperstone DEMO** runner for three gold-only research_v2 setups. Operator UX mirrors the GBPJPY `demo-run` one-command style. **Research PASS / freeze / hold-out are not claimed** for these presets.
 
 ## Strategies (not GBPJPY)
 
 | Preset | Idea |
 | --- | --- |
+| `asia_tokyo_orb_retest` | Tokyo 09:00–09:15 ORB → breakout → retest → 1.5R; flatten 12:00 Tokyo |
 | `london_sweep_reclaim` | Asia range → London sweep → reclaim → mid-range target; flatten 11:00 London |
-| `ny_compressed_orb_retest` | 15m NY ORB → breakout → retest → 1.5R; flatten 12:00 NY |
+| `ny_compressed_orb_retest` | NY 09:30–09:45 ORB → breakout → retest → 1.5R; flatten 12:00 NY |
 
-Do **not** port GBPJPY `trend_m15_ema50` onto gold. V1 gold range/momentum/pullback presets already **FAIL**ed research.
+Do **not** port GBPJPY `trend_m15_ema50` onto gold. V1 gold range/momentum/pullback presets already **FAIL**ed research. All three are exploratory.
 
-`--preset both` (London then New York) is the default for `scripts/start_demo.ps1`.
+`--preset both` runs **all three** (Asia → London → NY). Default for `scripts/start_demo.bat`.
 
 ## One command (Windows)
 

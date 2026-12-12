@@ -67,6 +67,7 @@ class SignalBuild:
 PRIMARY_PRESETS: tuple[V2Preset, ...] = (
     V2Preset(name="london_sweep_reclaim", timezone="Europe/London", kind="london_sweep"),
     V2Preset(name="ny_compressed_orb_retest", timezone="America/New_York", kind="ny_orb"),
+    V2Preset(name="asia_tokyo_orb_retest", timezone="Asia/Tokyo", kind="asia_orb"),
 )
 
 
@@ -97,6 +98,20 @@ def sensitivity_presets() -> list[V2Preset]:
             name="ny_compressed_orb_retest",
             timezone="America/New_York",
             kind="ny_orb",
+            range_cap_atr=3.00,
+            role="sensitivity",
+        ),
+        V2Preset(
+            name="asia_tokyo_orb_retest",
+            timezone="Asia/Tokyo",
+            kind="asia_orb",
+            range_cap_atr=2.00,
+            role="sensitivity",
+        ),
+        V2Preset(
+            name="asia_tokyo_orb_retest",
+            timezone="Asia/Tokyo",
+            kind="asia_orb",
             range_cap_atr=3.00,
             role="sensitivity",
         ),
@@ -189,7 +204,28 @@ def generate_setups(
     if preset.kind == "london_sweep":
         return _london_sweep(m5, preset, train_end=train_end)
     if preset.kind == "ny_orb":
-        return _ny_orb(m5, preset, train_end=train_end)
+        return _orb_retest(
+            m5,
+            preset,
+            train_end=train_end,
+            range_start=(9, 30),
+            range_end=(9, 45),
+            scan_start=(9, 45),
+            cutoff=(11, 0),
+            flatten=(12, 0),
+        )
+    if preset.kind == "asia_orb":
+        # Tokyo open 15m box → breakout/retest; third gold session after Asia/London/NY ask.
+        return _orb_retest(
+            m5,
+            preset,
+            train_end=train_end,
+            range_start=(9, 0),
+            range_end=(9, 15),
+            scan_start=(9, 15),
+            cutoff=(11, 0),
+            flatten=(12, 0),
+        )
     raise ValueError(f"unknown v2 kind {preset.kind}")
 
 
@@ -342,15 +378,26 @@ def _london_sweep(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp
     return built
 
 
-def _ny_orb(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp | None) -> SignalBuild:
+def _orb_retest(
+    m5: pd.DataFrame,
+    preset: V2Preset,
+    *,
+    train_end: pd.Timestamp | None,
+    range_start: tuple[int, int],
+    range_end: tuple[int, int],
+    scan_start: tuple[int, int],
+    cutoff: tuple[int, int],
+    flatten: tuple[int, int],
+) -> SignalBuild:
+    """Shared compressed ORB + retest used by NY and Asia Tokyo presets."""
     built = SignalBuild()
     tz = get_zoneinfo(preset.timezone)
     complete = m5.loc[m5["complete"]].copy() if len(m5) else m5
     atr = wilder_atr(complete, 14) if len(complete) else pd.Series(dtype="float64")
 
     for day in _weekdays(m5, preset.timezone):
-        range_opens = _expected_opens(day, (9, 30), (9, 45), tz)
-        marker = range_opens[0] if range_opens else _local_stamp(day, 9, 30, tz)
+        range_opens = _expected_opens(day, range_start, range_end, tz)
+        marker = range_opens[0] if range_opens else _local_stamp(day, range_start[0], range_start[1], tz)
         ranged = _collect_range(m5, range_opens)
         if ranged is None:
             built.skips.append((preset.name, marker, "incomplete_reference_range"))
@@ -359,7 +406,7 @@ def _ny_orb(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp | Non
             built.skips.append((preset.name, marker, "split_boundary"))
             continue
 
-        atr_bar = range_opens[-1]  # 09:40 bar, known at 09:45
+        atr_bar = range_opens[-1]
         if atr_bar not in atr.index or pd.isna(atr.loc[atr_bar]) or float(atr.loc[atr_bar]) <= 0:
             built.skips.append((preset.name, marker, "atr_unavailable"))
             continue
@@ -373,15 +420,14 @@ def _ny_orb(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp | Non
             built.skips.append((preset.name, marker, "range_too_wide"))
             continue
 
-        flatten = _local_stamp(day, 12, 0, tz)
-        cutoff = _local_stamp(day, 11, 0, tz)
-        scan_start = _local_stamp(day, 9, 45, tz)
-        # Breakout bars must close before 11:00, and leave room for a later retest fill before 11:00.
-        scan_end = cutoff
+        flatten_ts = _local_stamp(day, flatten[0], flatten[1], tz)
+        cutoff_ts = _local_stamp(day, cutoff[0], cutoff[1], tz)
+        scan_from = _local_stamp(day, scan_start[0], scan_start[1], tz)
+        scan_end = cutoff_ts
 
         first = None
         prev = atr_bar
-        cursor = scan_start
+        cursor = scan_from
         gap = False
         while cursor < scan_end:
             row = bar_at(m5, cursor)
@@ -455,7 +501,7 @@ def _ny_orb(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp | Non
 
         confirm_ts, confirm_row = confirmed
         confirm_close = confirm_ts + pd.Timedelta(minutes=5)
-        if confirm_close >= cutoff:
+        if confirm_close >= cutoff_ts:
             built.skips.append((preset.name, confirm_ts, "entry_cutoff"))
             continue
         if direction == "long":
@@ -474,8 +520,8 @@ def _ny_orb(m5: pd.DataFrame, preset: V2Preset, *, train_end: pd.Timestamp | Non
                 tp=None,
                 atr=a_val,
                 local_date=local_date,
-                flatten_utc=flatten,
-                cutoff_utc=cutoff,
+                flatten_utc=flatten_ts,
+                cutoff_utc=cutoff_ts,
                 target_mode="r_from_fill",
                 target_r=preset.target_r,
                 min_rr=None,

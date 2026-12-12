@@ -779,13 +779,17 @@ def test_preflight_payload_omits_login():
     assert payload["orders_sent"] == 0
 
 
-def test_select_presets_priority_is_london_then_ny():
+def test_select_presets_priority_is_asia_london_ny():
     assert select_presets(["ny_compressed_orb_retest", "london_sweep_reclaim"]) == [
         "london_sweep_reclaim",
         "ny_compressed_orb_retest",
     ]
-    assert select_presets(["both"]) == ["london_sweep_reclaim", "ny_compressed_orb_retest"]
-    assert select_presets("ny_compressed_orb_retest") == ["ny_compressed_orb_retest"]
+    assert select_presets(["both"]) == [
+        "asia_tokyo_orb_retest",
+        "london_sweep_reclaim",
+        "ny_compressed_orb_retest",
+    ]
+    assert select_presets("asia_tokyo_orb_retest") == ["asia_tokyo_orb_retest"]
 
 
 def test_once_runs_one_cycle_and_continuous_holds_lock(tmp_path: Path):

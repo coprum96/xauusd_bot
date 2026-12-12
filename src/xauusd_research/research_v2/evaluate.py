@@ -198,10 +198,12 @@ def _walk_forward(
 def _neighbors(preset: V2Preset) -> list[V2Preset]:
     if preset.kind == "london_sweep":
         return [replace(preset, sweep_atr=0.16, role="sensitivity"), replace(preset, sweep_atr=0.24, role="sensitivity")]
-    return [
-        replace(preset, range_cap_atr=2.00, role="sensitivity"),
-        replace(preset, range_cap_atr=3.00, role="sensitivity"),
-    ]
+    if preset.kind in {"ny_orb", "asia_orb"}:
+        return [
+            replace(preset, range_cap_atr=2.00, role="sensitivity"),
+            replace(preset, range_cap_atr=3.00, role="sensitivity"),
+        ]
+    return []
 
 
 def run_research_v2(

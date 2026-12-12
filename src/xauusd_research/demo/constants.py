@@ -67,7 +67,11 @@ ORDER_FINAL_STATES = frozenset(
 # Weekend start → Monday London: keep verified coverage usable across the gap.
 LIVE_NEWS_MAX_AGE_HOURS = 72
 
-PRIMARY_PRESETS = ("london_sweep_reclaim", "ny_compressed_orb_retest")
+PRIMARY_PRESETS = (
+    "asia_tokyo_orb_retest",
+    "london_sweep_reclaim",
+    "ny_compressed_orb_retest",
+)
 SHARED_MAX_NEW_ENTRIES_PER_DAY = 5
 LIVE_NEWS_RELATIVE = "config/demo/xauusd_live_news.json"
 RISK_RELATIVE = "config/demo/xauusd_risk.json"

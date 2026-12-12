@@ -100,15 +100,39 @@
       "target_r_from_modeled_fill": 1.5,
       "flatten": "12:00",
       "entry_cutoff": "11:00"
+    },
+    {
+      "name": "asia_tokyo_orb_retest",
+      "role": "primary",
+      "exploratory": true,
+      "timezone": "Asia/Tokyo",
+      "reference_window": ["09:00", "09:15"],
+      "range_cap_atr": 2.50,
+      "range_cap_sensitivity": [2.00, 3.00],
+      "breakout_start": "09:15",
+      "breakout_atr": 0.10,
+      "breakout": "closed M5 beyond H+0.10A for long or below L-0.10A for short",
+      "retest_bars": 3,
+      "retest": "long low <= H and close > H; short high >= L and close < L",
+      "cancel": "close at or back through the broken edge before confirmation",
+      "breakout_attempts": "only the first breakout attempt of the day",
+      "confirmation_and_fill_before": "11:00",
+      "stop": "retest low - 0.10A for long; retest high + 0.10A for short",
+      "stop_buffer_atr": 0.10,
+      "target_r_from_modeled_fill": 1.5,
+      "flatten": "12:00",
+      "entry_cutoff": "11:00"
     }
   ],
   "trials": {
-    "primary": ["london_sweep_reclaim", "ny_compressed_orb_retest"],
+    "primary": ["london_sweep_reclaim", "ny_compressed_orb_retest", "asia_tokyo_orb_retest"],
     "sensitivity": [
       "london_sweep_reclaim sweep_atr=0.16",
       "london_sweep_reclaim sweep_atr=0.24",
       "ny_compressed_orb_retest range_cap_atr=2.00",
-      "ny_compressed_orb_retest range_cap_atr=3.00"
+      "ny_compressed_orb_retest range_cap_atr=3.00",
+      "asia_tokyo_orb_retest range_cap_atr=2.00",
+      "asia_tokyo_orb_retest range_cap_atr=3.00"
     ],
     "ranking": false
   },

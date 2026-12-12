@@ -84,6 +84,7 @@ Multiple-testing note in reports is a **crude Sharpe/√N estimate**, not the Ba
 
 Operator flow mirrors GBPJPY `demo-run`, but the strategies are gold-only:
 
+- `asia_tokyo_orb_retest`
 - `london_sweep_reclaim`
 - `ny_compressed_orb_retest`
 

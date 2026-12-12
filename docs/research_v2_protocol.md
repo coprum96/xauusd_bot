@@ -73,6 +73,12 @@ The long stop is the retest low minus `0.10A`. The short stop is the retest high
 
 Sensitivity only: range cap 2.00 and 3.00.
 
+## C — `asia_tokyo_orb_retest`
+
+Timezone: `Asia/Tokyo`.
+
+Same compressed-ORB + retest mechanics as B, shifted to the Tokyo cash open: L/H freeze 09:00–09:15, breakout from 09:15, confirmation and fill before 11:00, flatten 12:00. Range-cap sensitivity 2.00 / 3.00.
+
 ## Evaluation
 
 Both fixed presets are reported, including failures, trade counts, skips, and the standard cost scenarios. Two primary trials and four sensitivity checks are logged. They are not ranked.

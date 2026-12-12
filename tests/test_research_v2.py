@@ -347,6 +347,44 @@ def test_ny_cancel_through_edge_and_expiry():
     assert any(reason == "retest_expired" for _, _, reason in built.skips)
 
 
+def _asia_rows(direction: str = "long") -> pd.DataFrame:
+    # Tokyo has no DST. 09:00 JST = 00:00 UTC.
+    open_utc = pd.Timestamp("2026-01-13 00:00", tz="UTC")
+    start = open_utc - pd.Timedelta(days=2)
+    end = open_utc + pd.Timedelta(hours=4)
+    rows = _minutes(start, end, price=2000.0)
+    rows = _paint(rows, open_utc, open_utc + pd.Timedelta(minutes=15), 2000.0, 2000.6, 1999.4, 2000.0)
+    rows = _paint(rows, open_utc, open_utc + pd.Timedelta(minutes=5), 2000.0, 2001.0, 1999.0, 2000.0)
+    breakout = open_utc + pd.Timedelta(minutes=15)  # 09:15 Tokyo
+    if direction == "long":
+        rows = _set_m5(rows, breakout, 2000.5, 2002.6, 2000.4, 2002.4)
+        retest = breakout + pd.Timedelta(minutes=5)
+        rows = _set_m5(rows, retest, 2002.0, 2002.2, 2000.85, 2001.40)
+        confirm_close = retest + pd.Timedelta(minutes=5)
+        rows = _paint(rows, confirm_close, open_utc + pd.Timedelta(hours=3), 2001.45, 2001.60, 2001.30, 2001.45)
+    else:
+        rows = _set_m5(rows, breakout, 1999.5, 1999.6, 1997.4, 1997.6)
+        retest = breakout + pd.Timedelta(minutes=5)
+        rows = _set_m5(rows, retest, 1998.0, 1999.15, 1997.8, 1998.60)
+        confirm_close = retest + pd.Timedelta(minutes=5)
+        rows = _paint(rows, confirm_close, open_utc + pd.Timedelta(hours=3), 1998.50, 1998.65, 1998.40, 1998.50)
+    return _frame(rows)
+
+
+def test_asia_tokyo_orb_long_and_short():
+    asia = next(p for p in PRIMARY_PRESETS if p.name == "asia_tokyo_orb_retest")
+    long = generate_setups(complete_closed_m5(_asia_rows("long")), asia)
+    assert long.setups, long.skips
+    assert long.setups[0].direction == "long"
+    assert long.setups[0].signal_time == pd.Timestamp("2026-01-13 00:20", tz="UTC")
+    assert long.setups[0].flatten_utc == pd.Timestamp("2026-01-13 03:00", tz="UTC")
+    assert long.setups[0].cutoff_utc == pd.Timestamp("2026-01-13 02:00", tz="UTC")
+
+    short = generate_setups(complete_closed_m5(_asia_rows("short")), asia)
+    assert short.setups, short.skips
+    assert short.setups[0].direction == "short"
+
+
 def test_absolute_stop_is_not_recentered_and_fill_uses_exact_minute(repo_paths):
     spec = load_instrument_spec()
     frame = _long_sweep_rows()
