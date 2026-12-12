@@ -15,7 +15,7 @@ from xauusd_research.demo.preflight import run_preflight
 from xauusd_research.demo.risk_config import SCHEMA
 from xauusd_research.demo.constants import LIVE_NEWS_RELATIVE
 from xauusd_research.demo.runner import GoldDemoRunner
-from xauusd_research.demo.telegram import maybe_load_dotenv
+from xauusd_research.demo.telegram import maybe_load_dotenv, run_notify_test
 from xauusd_research.demo.terminal import Mt5Terminal
 
 
@@ -47,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--once", action="store_true", help="Run a single evaluation cycle")
     run.add_argument("--print-schema", action="store_true")
 
+    sub.add_parser(
+        "notify-test",
+        help="One-shot Telegram connectivity check using XAUUSD_TELEGRAM_* from .env (no MT5)",
+    )
+
     schema = sub.add_parser("risk-schema", help="Print the gold risk config schema")
     schema.add_argument("--unused", action="store_true", help=argparse.SUPPRESS)
     return parser
@@ -74,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(SCHEMA, indent=2))
         return 0
     root = Paths().root
+    if args.command == "notify-test":
+        return run_notify_test(root=root)
+
     terminal = Mt5Terminal()
     runner: GoldDemoRunner | None = None
     try:

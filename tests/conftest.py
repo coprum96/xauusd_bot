@@ -39,6 +39,8 @@ def _isolate_telegram(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(tg.TESTING_ENV, "1")
     monkeypatch.delenv(tg.ENV_TOKEN, raising=False)
     monkeypatch.delenv(tg.ENV_CHAT, raising=False)
+    monkeypatch.delenv(tg.ENV_EXPECTED_BOT, raising=False)
+    monkeypatch.delenv(tg.ENV_ALERTS, raising=False)
 
     real_urlopen = urllib.request.urlopen
 

@@ -302,7 +302,20 @@ def _build_parser() -> argparse.ArgumentParser:
     fr.add_argument("--preset", required=True)
     fr.set_defaults(func=_cmd_freeze)
 
+    nt = sub.add_parser(
+        "notify-test",
+        help="One-shot Telegram check using XAUUSD_TELEGRAM_* from .env (no MT5)",
+    )
+    nt.set_defaults(func=_cmd_notify_test)
+
     return p
+
+
+def _cmd_notify_test(args: argparse.Namespace) -> int:
+    from xauusd_research.config import Paths
+    from xauusd_research.demo.telegram import run_notify_test
+
+    return run_notify_test(root=Paths().root)
 
 
 def main(argv: list[str] | None = None) -> int:

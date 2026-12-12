@@ -68,6 +68,7 @@ from xauusd_research.demo.state import GoldDemoState, load_state, save_state
 from xauusd_research.demo.telegram import (
     TelegramNotifier,
     duration_label,
+    infer_close_reason,
     load_telegram_config,
     msg_close,
     msg_entry,
@@ -478,28 +479,27 @@ class GoldDemoRunner:
                     end = pd.Timestamp(end).tz_localize("UTC")
                 duration = duration_label(start.to_pydatetime(), pd.Timestamp(end).to_pydatetime())
             max_trades = self._entry_cap() or 5
-            text = ""
-            if float(pnl) != 0.0:
-                text = msg_close(
-                    win=float(pnl) > 0,
-                    r_mult=r_mult,
-                    pnl_usd=float(pnl),
-                    entry=entry,
-                    exit_price=float(exit_price),
-                    duration=duration,
-                    day_r=float(self.state.realized_r),
-                    trades_today=int(self.state.trades),
-                    max_trades=max_trades,
-                    when=self.now.to_pydatetime(),
-                )
+            reason = infer_close_reason(record, float(exit_price))
+            text = msg_close(
+                win=float(pnl) > 0,
+                r_mult=r_mult,
+                pnl_usd=float(pnl),
+                entry=entry,
+                exit_price=float(exit_price),
+                duration=duration,
+                day_r=float(self.state.realized_r),
+                trades_today=int(self.state.trades),
+                max_trades=max_trades,
+                reason=reason,
+                when=self.now.to_pydatetime(),
+            )
             self.state.notified_close_tickets.append(ticket)
             try:
                 save_state(self.state_path, self.state)
             except Exception:  # noqa: BLE001
                 self.state.notified_close_tickets.remove(ticket)
                 return
-            if text:
-                self._notify(text)
+            self._notify(text)
         except Exception:  # noqa: BLE001 - notifications must never break trading
             pass
 
@@ -1399,6 +1399,7 @@ class GoldDemoRunner:
             direction_long = int(fresh.type) == 0
             price = quote.bid if direction_long else quote.ask
             record["close_price"] = float(price)
+            record["close_reason"] = "flatten"
             self.state.reconciled[ticket] = record
             request = {
                 "action": TRADE_ACTION_DEAL,

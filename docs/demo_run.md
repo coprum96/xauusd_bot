@@ -36,9 +36,16 @@ Shutdown stays no-send unless demo orders were explicitly enabled. Even then, sh
 
 ## Telegram alerts
 
-Entry and exit alerts use the same short Russian messages as the GBPJPY demo bot, labeled `XAUUSD DEMO`. They go to a separate private chat.
+Entry and exit alerts use short Russian messages labeled `XAUUSD DEMO`, including the close reason. Breakeven and zero-USD closes are kept. They go only to the owner-confirmed XAUUSD bot and a verified private chat.
 
-Set `XAUUSD_TELEGRAM_BOT_TOKEN` and `XAUUSD_TELEGRAM_CHAT_ID` in the environment or `.env`. The chat id must be a private chat. The GBPJPY `TELEGRAM_CHAT_ID` is not used as a destination. If that GBPJPY id is present in this process and matches the gold chat id, alerts stay disabled. Missing credentials disable alerts and do not stop the runner. There is no offline preview command.
+Set `XAUUSD_TELEGRAM_BOT_TOKEN` and `XAUUSD_TELEGRAM_CHAT_ID` in the project-root `.env`. After `notify-test`, set `XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME` to the confirmed public bot username (without `@`). Recurring alerts stay disabled until `XAUUSD_TELEGRAM_ALERTS=1`. The target is verified with Telegram `getMe` / `getChat` and fails closed if the bot identity or private chat cannot be confirmed. GBPJPY `TELEGRAM_*` credentials are never used. Missing or invalid settings disable alerts and do not stop the runner. There is no offline preview command.
+
+One-shot connectivity check (no MT5, no runner):
+
+```powershell
+python -m xauusd_research notify-test
+# or: xauusd-demo notify-test
+```
 
 ## Risk config schema
 
