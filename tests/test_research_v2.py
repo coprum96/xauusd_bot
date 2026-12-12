@@ -675,9 +675,10 @@ def test_research_v2_cli_synthetic_fixture(tmp_path: Path, repo_paths):
     assert "exploratory" in summary
     assert "london_sweep_reclaim" in summary
     assert "ny_compressed_orb_retest" in summary
+    assert "asia_tokyo_orb_retest" in summary
     logged = [json.loads(line) for line in (state / "variants.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert sum(1 for row in logged if row["role"] == "primary") == 2
-    assert sum(1 for row in logged if row["role"] == "sensitivity") == 4
+    assert sum(1 for row in logged if row["role"] == "primary") == 3
+    assert sum(1 for row in logged if row["role"] == "sensitivity") == 6
     assert all(row["exploratory"] for row in logged)
     assert all(row["ranked"] is False for row in logged)
     # Original variants log is not the v2 namespace.
