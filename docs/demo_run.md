@@ -19,10 +19,11 @@ MT5 must already be open and logged into **Pepperstone-Demo**. Algo Trading on. 
 
 ```powershell
 cd C:\path\to\xauusd_bot
-.\.venv\Scripts\Activate.ps1
 python -m xauusd_research notify-test
-.\scripts\start_demo.ps1
+scripts\start_demo.bat
 ```
+
+If `.ps1` is blocked by Windows execution policy, use the `.bat` above (or `powershell -ExecutionPolicy Bypass -File .\scripts\start_demo.ps1`).
 
 `start_demo.ps1` will:
 

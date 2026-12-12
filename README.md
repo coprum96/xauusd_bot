@@ -90,7 +90,7 @@ Operator flow mirrors GBPJPY `demo-run`, but the strategies are gold-only:
 ```powershell
 cp .env.example .env   # fill MT5_* and XAUUSD_TELEGRAM_BOT_TOKEN + CHAT_ID
 python -m xauusd_research notify-test
-.\scripts\start_demo.ps1
+scripts\start_demo.bat
 ```
 
 Full detail: [`docs/demo_run.md`](docs/demo_run.md). Kill switch: `state/xauusd_demo/STOP`.
