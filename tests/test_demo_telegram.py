@@ -87,20 +87,26 @@ def test_group_and_channel_chats_are_rejected_at_config():
         assert ENV_CHAT in cfg.blocked_reason
 
 
-def test_telegram_uses_xauusd_credentials_only_and_ignores_gbpjpy():
+def test_telegram_prefers_xauusd_keys_but_accepts_plain_telegram_fallback():
     cfg = load_telegram_config(
         env={
             ENV_TOKEN: "gold-token",
             ENV_CHAT: "424242",
             "TELEGRAM_BOT_TOKEN": "gbp-token",
-            "TELEGRAM_CHAT_ID": "424242",
+            "TELEGRAM_CHAT_ID": "999999",
         }
     )
     assert cfg.token == "gold-token"
     assert cfg.chat_id == "424242"
     assert cfg.blocked_reason == ""
 
-    missing = load_telegram_config(env={"TELEGRAM_CHAT_ID": "gbp-chat", "TELEGRAM_BOT_TOKEN": "gbp-token"})
+    fallback = load_telegram_config(
+        env={"TELEGRAM_BOT_TOKEN": "gbp-token", "TELEGRAM_CHAT_ID": "424242"}
+    )
+    assert fallback.token == "gbp-token"
+    assert fallback.chat_id == "424242"
+
+    missing = load_telegram_config(env={})
     assert not missing.credentials_present
     assert not missing.enabled
 

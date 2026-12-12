@@ -28,6 +28,9 @@ logger = logging.getLogger("xauusd_research.demo.telegram")
 
 ENV_TOKEN = "XAUUSD_TELEGRAM_BOT_TOKEN"
 ENV_CHAT = "XAUUSD_TELEGRAM_CHAT_ID"
+# Fallback names (same as GBPJPY) if the XAUUSD_* keys are empty.
+ENV_TOKEN_FALLBACK = "TELEGRAM_BOT_TOKEN"
+ENV_CHAT_FALLBACK = "TELEGRAM_CHAT_ID"
 # Kept for old .env files; ignored for enable/disable.
 ENV_EXPECTED_BOT = "XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME"
 ENV_ALERTS = "XAUUSD_TELEGRAM_ALERTS"
@@ -59,9 +62,19 @@ def maybe_load_dotenv(root: Path) -> None:
     try:
         from dotenv import load_dotenv
 
+        # Cwd first (where the operator usually keeps .env), then package root.
+        load_dotenv(Path.cwd() / ".env", override=False)
         load_dotenv(Path(root) / ".env", override=False)
     except Exception:  # noqa: BLE001
         logger.warning("could not load .env for Telegram")
+
+
+def _env_value(source: dict[str, str], *names: str) -> str:
+    for name in names:
+        raw = str(source.get(name, "") or "").strip().strip("'").strip('"')
+        if raw:
+            return raw
+    return ""
 
 
 def _normalize_bot_username(value: str) -> str:
@@ -107,8 +120,8 @@ class TelegramConfig:
 
 def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, str]] = None) -> TelegramConfig:
     source = env if env is not None else os.environ
-    token = str(source.get(ENV_TOKEN, "") or "").strip()
-    chat_id = str(source.get(ENV_CHAT, "") or "").strip()
+    token = _env_value(source, ENV_TOKEN, ENV_TOKEN_FALLBACK)
+    chat_id = _env_value(source, ENV_CHAT, ENV_CHAT_FALLBACK)
     blocked = ""
     if chat_id and (
         chat_id.startswith("-")
@@ -116,7 +129,7 @@ def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, s
         or not chat_id.isdigit()
         or int(chat_id) <= 0
     ):
-        blocked = f"{ENV_CHAT} must be a private numeric chat id"
+        blocked = f"{ENV_CHAT} must be a private numeric chat id (digits only, not a group)"
     return TelegramConfig(
         token=token,
         chat_id=chat_id,
@@ -486,9 +499,17 @@ def notify_test(
     out = stdout if stdout is not None else __import__("sys").stdout
     cfg = load_telegram_config(timeout_seconds=timeout_seconds, env=env)
     if not cfg.token:
-        return False, f"missing or malformed {ENV_TOKEN}"
+        return (
+            False,
+            f"missing {ENV_TOKEN} in .env (or {ENV_TOKEN_FALLBACK}). "
+            f"Put .env in the project folder and use: {ENV_TOKEN}=...",
+        )
     if not cfg.chat_id:
-        return False, f"missing or malformed {ENV_CHAT}"
+        return (
+            False,
+            f"missing {ENV_CHAT} in .env (or {ENV_CHAT_FALLBACK}). "
+            f"Use your private numeric chat id, digits only.",
+        )
     if cfg.blocked_reason:
         return False, cfg.blocked_reason
 
