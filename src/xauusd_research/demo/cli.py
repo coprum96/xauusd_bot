@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     check_tg = sub.add_parser(
         "check-telegram",
-        help="Require XAUUSD_TELEGRAM_* + ALERTS=1 for start_demo (no network send)",
+        help="Require XAUUSD_TELEGRAM_BOT_TOKEN + CHAT_ID and verify the private chat",
     )
     check_tg.add_argument("--unused", action="store_true", help=argparse.SUPPRESS)
 
@@ -124,13 +124,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         from xauusd_research.demo.telegram import verify_telegram_target
 
-        verified, detail = verify_telegram_target(cfg, require_expected_bot=True, allow_live=True)
+        verified, detail = verify_telegram_target(cfg, require_expected_bot=False, allow_live=True)
         if not verified.target_verified:
             print(f"error: Telegram target verification failed: {detail}", file=sys.stderr)
             return 2
         print(
             f"telegram ready: @{verified.verified_bot_username} "
-            f"chat={verified.verified_chat_name or verified.chat_id} alerts=1"
+            f"chat={verified.verified_chat_name or verified.chat_id}"
         )
         return 0
     if args.command == "prepare-live-news":

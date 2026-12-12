@@ -1,12 +1,8 @@
 """Non-blocking Telegram notifications for XAUUSD demo-run.
 
-Credentials come only from the environment: ``XAUUSD_TELEGRAM_BOT_TOKEN``,
-``XAUUSD_TELEGRAM_CHAT_ID``, and (for recurring alerts) the owner-confirmed
-``XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME``. They are never read from config and
-never written to logs. GBPJPY ``TELEGRAM_*`` credentials are never used.
-
-Recurring alerts stay disabled unless ``XAUUSD_TELEGRAM_ALERTS`` is opted in
-and the bot identity plus private chat are verified via getMe/getChat.
+Credentials come only from the environment: ``XAUUSD_TELEGRAM_BOT_TOKEN`` and
+``XAUUSD_TELEGRAM_CHAT_ID``. They are never read from config and never written
+to logs. GBPJPY ``TELEGRAM_*`` credentials are never used.
 """
 
 from __future__ import annotations
@@ -32,6 +28,7 @@ logger = logging.getLogger("xauusd_research.demo.telegram")
 
 ENV_TOKEN = "XAUUSD_TELEGRAM_BOT_TOKEN"
 ENV_CHAT = "XAUUSD_TELEGRAM_CHAT_ID"
+# Kept for old .env files; ignored for enable/disable.
 ENV_EXPECTED_BOT = "XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME"
 ENV_ALERTS = "XAUUSD_TELEGRAM_ALERTS"
 TESTING_ENV = "XAUUSD_BOT_TESTING"
@@ -67,10 +64,6 @@ def maybe_load_dotenv(root: Path) -> None:
         logger.warning("could not load .env for Telegram")
 
 
-def _truthy(value: str) -> bool:
-    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def _normalize_bot_username(value: str) -> str:
     return str(value or "").strip().lstrip("@")
 
@@ -95,7 +88,7 @@ class TelegramConfig:
     token: str
     chat_id: str
     expected_bot_username: str = ""
-    alerts_opt_in: bool = False
+    alerts_opt_in: bool = True
     timeout_seconds: float = 5.0
     blocked_reason: str = ""
     target_verified: bool = False
@@ -108,22 +101,14 @@ class TelegramConfig:
 
     @property
     def enabled(self) -> bool:
-        """Recurring alerts: opt-in + owner-confirmed bot + verified private target."""
-        return (
-            self.credentials_present
-            and bool(self.expected_bot_username)
-            and self.alerts_opt_in
-            and self.target_verified
-            and not self.blocked_reason
-        )
+        """Alerts when token+chat are set and the private chat was verified."""
+        return self.credentials_present and self.target_verified and not self.blocked_reason
 
 
 def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, str]] = None) -> TelegramConfig:
     source = env if env is not None else os.environ
     token = str(source.get(ENV_TOKEN, "") or "").strip()
     chat_id = str(source.get(ENV_CHAT, "") or "").strip()
-    expected = _normalize_bot_username(str(source.get(ENV_EXPECTED_BOT, "") or ""))
-    alerts_opt_in = _truthy(str(source.get(ENV_ALERTS, "") or ""))
     blocked = ""
     if chat_id and (
         chat_id.startswith("-")
@@ -135,15 +120,13 @@ def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, s
     return TelegramConfig(
         token=token,
         chat_id=chat_id,
-        expected_bot_username=expected,
-        alerts_opt_in=alerts_opt_in,
         timeout_seconds=timeout_seconds,
         blocked_reason=blocked,
     )
 
 
 def require_telegram_alerts_ready(env: Optional[dict[str, str]] = None) -> TelegramConfig:
-    """Fail closed when start_demo needs recurring XAUUSD Telegram alerts."""
+    """Fail closed when start_demo needs XAUUSD Telegram credentials."""
     cfg = load_telegram_config(env=env)
     if not cfg.token:
         raise ValueError(f"missing {ENV_TOKEN}")
@@ -151,10 +134,6 @@ def require_telegram_alerts_ready(env: Optional[dict[str, str]] = None) -> Teleg
         raise ValueError(f"missing {ENV_CHAT}")
     if cfg.blocked_reason:
         raise ValueError(cfg.blocked_reason)
-    if not cfg.expected_bot_username:
-        raise ValueError(f"missing {ENV_EXPECTED_BOT} (set after notify-test, no @)")
-    if not cfg.alerts_opt_in:
-        raise ValueError(f"set {ENV_ALERTS}=1 after notify-test to enable recurring alerts")
     return cfg
 
 
@@ -221,19 +200,17 @@ def call_telegram(
 def verify_telegram_target(
     cfg: TelegramConfig,
     *,
-    require_expected_bot: bool = True,
+    require_expected_bot: bool = False,
     allow_live: bool = False,
     transport: Optional[TelegramTransport] = None,
 ) -> tuple[TelegramConfig, str]:
-    """Fail closed unless getMe/getChat confirm the owner bot and a private chat."""
+    """Fail closed unless getMe/getChat confirm a bot and a private chat."""
     if cfg.blocked_reason:
         return replace(cfg, target_verified=False), cfg.blocked_reason
     if not cfg.token:
         return replace(cfg, target_verified=False), f"missing {ENV_TOKEN}"
     if not cfg.chat_id:
         return replace(cfg, target_verified=False), f"missing {ENV_CHAT}"
-    if require_expected_bot and not cfg.expected_bot_username:
-        return replace(cfg, target_verified=False), f"missing {ENV_EXPECTED_BOT}"
 
     ok_me, me, detail_me = call_telegram(cfg, "getMe", allow_live=allow_live, transport=transport)
     if not ok_me or not isinstance(me, dict):
@@ -241,8 +218,9 @@ def verify_telegram_target(
     bot_username = _normalize_bot_username(str(me.get("username") or ""))
     if not bot_username:
         return replace(cfg, target_verified=False), "getMe did not return a bot username"
-    if require_expected_bot and bot_username.lower() != cfg.expected_bot_username.lower():
-        return replace(cfg, target_verified=False), f"bot username does not match {ENV_EXPECTED_BOT}"
+    if require_expected_bot and cfg.expected_bot_username:
+        if bot_username.lower() != cfg.expected_bot_username.lower():
+            return replace(cfg, target_verified=False), f"bot username does not match {ENV_EXPECTED_BOT}"
 
     ok_chat, chat, detail_chat = call_telegram(
         cfg,
@@ -280,25 +258,13 @@ def send_telegram_message(
     require_opt_in: bool = True,
     transport: Optional[TelegramTransport] = None,
 ) -> tuple[bool, str]:
-    if require_opt_in:
-        if not cfg.enabled:
-            if cfg.blocked_reason:
-                return False, cfg.blocked_reason
-            if not cfg.alerts_opt_in:
-                return False, f"telegram alerts disabled (set {ENV_ALERTS}=1 to opt in)"
-            if not cfg.target_verified:
-                return False, "telegram target is not verified"
-            if not cfg.expected_bot_username:
-                return False, f"missing {ENV_EXPECTED_BOT}"
-            return False, f"telegram disabled (missing {ENV_TOKEN} or {ENV_CHAT})"
-    else:
-        if not cfg.credentials_present:
-            missing = [name for name, value in ((ENV_TOKEN, cfg.token), (ENV_CHAT, cfg.chat_id)) if not value]
-            return False, f"missing {', '.join(missing)}"
-        if cfg.blocked_reason:
-            return False, cfg.blocked_reason
-        if not cfg.target_verified:
-            return False, "telegram target is not verified"
+    if not cfg.credentials_present:
+        missing = [name for name, value in ((ENV_TOKEN, cfg.token), (ENV_CHAT, cfg.chat_id)) if not value]
+        return False, f"missing {', '.join(missing)}"
+    if cfg.blocked_reason:
+        return False, cfg.blocked_reason
+    if not cfg.target_verified:
+        return False, "telegram target is not verified"
 
     params: dict[str, str] = {"chat_id": cfg.chat_id, "text": text[:3500]}
     if parse_mode:
@@ -333,19 +299,13 @@ class TelegramNotifier:
         self._queue: queue.Queue[Optional[str]] = queue.Queue(maxsize=200)
         self._thread: Optional[threading.Thread] = None
         self.cfg = cfg
-        if not cfg.alerts_opt_in:
-            logger.warning(
-                "Telegram alerts disabled by default; set %s=1 after notify-test to opt in",
-                ENV_ALERTS,
-            )
-            return
-        if cfg.blocked_reason or not cfg.credentials_present or not cfg.expected_bot_username:
-            reason = cfg.blocked_reason or f"set {ENV_TOKEN}, {ENV_CHAT}, and {ENV_EXPECTED_BOT}"
+        if cfg.blocked_reason or not cfg.credentials_present:
+            reason = cfg.blocked_reason or f"set {ENV_TOKEN} and {ENV_CHAT}"
             logger.warning("Telegram notifications disabled: %s", reason)
             return
         verified, detail = verify_telegram_target(
             cfg,
-            require_expected_bot=True,
+            require_expected_bot=False,
             allow_live=allow_live,
             transport=transport,
         )

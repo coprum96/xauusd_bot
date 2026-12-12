@@ -34,7 +34,7 @@ Write-Host "repo: $Root"
 Write-Host "python: $VenvPython"
 
 if (-not $SkipTelegramCheck) {
-    Write-Host "checking Telegram (.env XAUUSD_TELEGRAM_* + ALERTS=1)..."
+    Write-Host "checking Telegram (.env token + chat_id)..."
     Invoke-Demo @("check-telegram")
 }
 

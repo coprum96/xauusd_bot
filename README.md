@@ -88,9 +88,8 @@ Operator flow mirrors GBPJPY `demo-run`, but the strategies are gold-only:
 - `ny_compressed_orb_retest`
 
 ```powershell
-cp .env.example .env   # fill MT5_* and XAUUSD_TELEGRAM_*
+cp .env.example .env   # fill MT5_* and XAUUSD_TELEGRAM_BOT_TOKEN + CHAT_ID
 python -m xauusd_research notify-test
-# then set XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME and XAUUSD_TELEGRAM_ALERTS=1
 .\scripts\start_demo.ps1
 ```
 

@@ -18,16 +18,15 @@ Do **not** port GBPJPY `trend_m15_ema50` onto gold. V1 gold range/momentum/pullb
 MT5 must already be open and logged into **Pepperstone-Demo**. Algo Trading on. This script does not launch MT5.
 
 ```powershell
-cd C:\path\to\xauusd-demo-orders
+cd C:\path\to\xauusd_bot
 .\.venv\Scripts\Activate.ps1
 python -m xauusd_research notify-test
-# after a successful test: set XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME and XAUUSD_TELEGRAM_ALERTS=1 in .env
 .\scripts\start_demo.ps1
 ```
 
 `start_demo.ps1` will:
 
-1. Fail closed unless Telegram recurring alerts are ready (`check-telegram`)
+1. Check Telegram token + chat (`check-telegram`)
 2. Create `config/demo/xauusd_risk.json` from tracked defaults when missing (`ensure-risk`)
 3. Write fresh `config/demo/xauusd_live_news.json` (`prepare-live-news`)
 4. Run continuous `demo-run --preset both --enable-demo-orders`
@@ -80,22 +79,19 @@ Schema: `config/demo/xauusd_live_news.schema.json`. Placeholder example is not v
 
 ## Telegram alerts
 
-Entry and exit alerts use short Russian messages labeled `XAUUSD DEMO`, including the close reason. They go only to the owner-confirmed XAUUSD bot and a verified private chat.
+Entry and exit alerts use short Russian messages labeled `XAUUSD DEMO`.
 
-Set in project-root `.env`:
+In `.env` only two fields:
 
 ```
 XAUUSD_TELEGRAM_BOT_TOKEN=...
-XAUUSD_TELEGRAM_CHAT_ID=...          # private numeric chat id
-XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME=...   # after notify-test, no @
-XAUUSD_TELEGRAM_ALERTS=1
+XAUUSD_TELEGRAM_CHAT_ID=...   # private numeric chat id
 ```
 
-Do not reuse GBPJPY `TELEGRAM_*` credentials. `start_demo.ps1` requires the full set above. Missing settings disable alerts inside the runner itself, but the start script refuses to launch with orders until Telegram is ready.
+Do not reuse GBPJPY `TELEGRAM_*` keys.
 
 ```powershell
 python -m xauusd_research notify-test
-# or: xauusd-demo notify-test
 python -m xauusd_research.demo check-telegram
 ```
 

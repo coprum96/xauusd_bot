@@ -13,9 +13,7 @@ import pytest
 from xauusd_research.demo.constants import GOLD_MAGIC, STATE_RELATIVE
 from xauusd_research.demo.state import GoldDemoState, save_state
 from xauusd_research.demo.telegram import (
-    ENV_ALERTS,
     ENV_CHAT,
-    ENV_EXPECTED_BOT,
     ENV_TOKEN,
     NOTIFY_TEST_TEXT,
     RecordingNotifier,
@@ -45,8 +43,6 @@ def _env(**overrides: str) -> dict[str, str]:
     base = {
         ENV_TOKEN: "000000000:TESTTOKEN_XAUUSD_ONLY",
         ENV_CHAT: "424242",
-        ENV_EXPECTED_BOT: "xauusd_alerts_bot",
-        ENV_ALERTS: "1",
     }
     base.update(overrides)
     return base
@@ -96,8 +92,6 @@ def test_telegram_uses_xauusd_credentials_only_and_ignores_gbpjpy():
         env={
             ENV_TOKEN: "gold-token",
             ENV_CHAT: "424242",
-            ENV_EXPECTED_BOT: "xauusd_alerts_bot",
-            ENV_ALERTS: "1",
             "TELEGRAM_BOT_TOKEN": "gbp-token",
             "TELEGRAM_CHAT_ID": "424242",
         }
@@ -105,33 +99,24 @@ def test_telegram_uses_xauusd_credentials_only_and_ignores_gbpjpy():
     assert cfg.token == "gold-token"
     assert cfg.chat_id == "424242"
     assert cfg.blocked_reason == ""
-    # Same numeric chat id as GBPJPY is allowed; bot identity is verified separately.
-    assert cfg.alerts_opt_in is True
 
     missing = load_telegram_config(env={"TELEGRAM_CHAT_ID": "gbp-chat", "TELEGRAM_BOT_TOKEN": "gbp-token"})
     assert not missing.credentials_present
     assert not missing.enabled
 
 
-def test_alerts_disabled_by_default_without_opt_in():
-    cfg = load_telegram_config(env=_env(**{ENV_ALERTS: ""}))
-    assert cfg.alerts_opt_in is False
+def test_missing_credentials_do_not_send():
+    cfg = load_telegram_config(env={})
     assert not cfg.enabled
     transport = _ok_transport()
-    verified, _ = verify_telegram_target(cfg, transport=transport, allow_live=True)
-    ok, detail = send_telegram_message(verified, "nope", allow_live=True, transport=transport)
+    ok, detail = send_telegram_message(cfg, "nope", allow_live=True, transport=transport)
     assert ok is False
-    assert ENV_ALERTS in detail
+    assert ENV_TOKEN in detail
     assert "sendMessage" not in transport.calls
 
 
-def test_wrong_bot_or_non_private_chat_fail_closed():
-    wrong_bot = _ok_transport(bot_username="gbpjpy_bot")
+def test_non_private_chat_fail_closed():
     cfg = load_telegram_config(env=_env())
-    verified, detail = verify_telegram_target(cfg, transport=wrong_bot, allow_live=True)
-    assert not verified.target_verified
-    assert ENV_EXPECTED_BOT in detail
-
     group = _ok_transport(chat_type="supergroup")
     verified_group, detail_group = verify_telegram_target(cfg, transport=group, allow_live=True)
     assert not verified_group.target_verified
@@ -283,17 +268,13 @@ def test_cli_exposes_notify_test_on_research_and_demo():
 def test_require_telegram_alerts_ready_for_start_demo():
     from xauusd_research.demo.telegram import require_telegram_alerts_ready
 
-    with pytest.raises(ValueError, match="ALERTS"):
-        require_telegram_alerts_ready(
-            env=_env(**{ENV_ALERTS: "", ENV_EXPECTED_BOT: "xauusd_alerts_bot"})
-        )
-    with pytest.raises(ValueError, match="EXPECTED"):
-        require_telegram_alerts_ready(env=_env(**{ENV_EXPECTED_BOT: "", ENV_ALERTS: "1"}))
-    cfg = require_telegram_alerts_ready(
-        env=_env(**{ENV_EXPECTED_BOT: "xauusd_alerts_bot", ENV_ALERTS: "1"})
-    )
-    assert cfg.expected_bot_username == "xauusd_alerts_bot"
-    assert cfg.alerts_opt_in is True
+    with pytest.raises(ValueError, match=ENV_TOKEN):
+        require_telegram_alerts_ready(env={ENV_CHAT: "424242"})
+    with pytest.raises(ValueError, match=ENV_CHAT):
+        require_telegram_alerts_ready(env={ENV_TOKEN: "tok"})
+    cfg = require_telegram_alerts_ready(env=_env())
+    assert cfg.token
+    assert cfg.chat_id == "424242"
 
 
 def test_entry_alert_recorded_without_real_send(tmp_path: Path):
@@ -441,14 +422,14 @@ def test_no_order_path_does_not_alert_entry(tmp_path: Path):
 
 def test_disabled_notifier_drops_book_awaiting_sends(tmp_path: Path):
     transport = _ok_transport()
-    notifier = TelegramNotifier(load_telegram_config(env=_env(**{ENV_ALERTS: ""})), transport=transport, allow_live=True)
+    notifier = TelegramNotifier(load_telegram_config(env={}), transport=transport, allow_live=True)
     assert not notifier.cfg.enabled
     notifier.notify("should stay local")
     notifier.close()
     assert "sendMessage" not in transport.calls
 
 
-def test_verified_opt_in_notifier_routes_to_private_chat():
+def test_verified_notifier_routes_to_private_chat():
     transport = _ok_transport()
     cfg = load_telegram_config(env=_env())
     notifier = TelegramNotifier(cfg, transport=transport, allow_live=True, max_retries=0)
