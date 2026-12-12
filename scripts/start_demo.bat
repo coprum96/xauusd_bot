@@ -8,8 +8,21 @@ cd /d "%~dp0\.."
 
 set "PY=.venv\Scripts\python.exe"
 if not exist "%PY%" (
-  echo Missing .venv. Run: python -m venv .venv ^&^& .venv\Scripts\python.exe -m pip install -e ".[dev]"
+  echo Missing .venv.
+  echo Run these once:
+  echo   python -m venv .venv
+  echo   .venv\Scripts\python.exe -m pip install -r requirements.txt
+  echo   .venv\Scripts\python.exe -m pip install -e .
   exit /b 1
+)
+
+"%PY%" -c "import pandas" 1>nul 2>nul
+if errorlevel 1 (
+  echo pandas missing in .venv — installing dependencies...
+  "%PY%" -m pip install -r requirements.txt
+  if errorlevel 1 exit /b %errorlevel%
+  "%PY%" -m pip install -e .
+  if errorlevel 1 exit /b %errorlevel%
 )
 
 echo repo: %CD%
