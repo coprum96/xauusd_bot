@@ -275,6 +275,25 @@ def test_cli_exposes_notify_test_on_research_and_demo():
     assert research.command == "notify-test"
     demo = build_demo_parser().parse_args(["notify-test"])
     assert demo.command == "notify-test"
+    assert build_demo_parser().parse_args(["check-telegram"]).command == "check-telegram"
+    assert build_demo_parser().parse_args(["prepare-live-news"]).command == "prepare-live-news"
+    assert build_demo_parser().parse_args(["ensure-risk"]).command == "ensure-risk"
+
+
+def test_require_telegram_alerts_ready_for_start_demo():
+    from xauusd_research.demo.telegram import require_telegram_alerts_ready
+
+    with pytest.raises(ValueError, match="ALERTS"):
+        require_telegram_alerts_ready(
+            env=_env(**{ENV_ALERTS: "", ENV_EXPECTED_BOT: "xauusd_alerts_bot"})
+        )
+    with pytest.raises(ValueError, match="EXPECTED"):
+        require_telegram_alerts_ready(env=_env(**{ENV_EXPECTED_BOT: "", ENV_ALERTS: "1"}))
+    cfg = require_telegram_alerts_ready(
+        env=_env(**{ENV_EXPECTED_BOT: "xauusd_alerts_bot", ENV_ALERTS: "1"})
+    )
+    assert cfg.expected_bot_username == "xauusd_alerts_bot"
+    assert cfg.alerts_opt_in is True
 
 
 def test_entry_alert_recorded_without_real_send(tmp_path: Path):

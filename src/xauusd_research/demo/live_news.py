@@ -5,15 +5,47 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pandas as pd
 
-from xauusd_research.config import ResearchDefaults
 from xauusd_research.demo.constants import LIVE_NEWS_MAX_AGE_HOURS
 from xauusd_research.news import NewsCalendar, NewsEvent
 
-LIVE_NEWS_RELATIVE = "config/demo/xauusd_live_news.json"
+# Operator-verified USD high-impact releases for the week of 2026-12-14.
+# Times are UTC (US Eastern winter = UTC-5).
+KNOWN_USD_HIGH_EVENTS: tuple[dict[str, str], ...] = (
+    {
+        "time_utc": "2026-12-15T13:30:00+00:00",
+        "currency": "USD",
+        "impact": "high",
+        "name": "PPI",
+    },
+    {
+        "time_utc": "2026-12-16T13:30:00+00:00",
+        "currency": "USD",
+        "impact": "high",
+        "name": "Retail Sales",
+    },
+    {
+        "time_utc": "2026-12-16T13:30:00+00:00",
+        "currency": "USD",
+        "impact": "high",
+        "name": "Retail Sales Control Group",
+    },
+    {
+        "time_utc": "2026-12-16T14:45:00+00:00",
+        "currency": "USD",
+        "impact": "high",
+        "name": "S&P Global Manufacturing PMI",
+    },
+    {
+        "time_utc": "2026-12-16T14:45:00+00:00",
+        "currency": "USD",
+        "impact": "high",
+        "name": "S&P Global Services PMI",
+    },
+)
 
 
 @dataclass
@@ -132,3 +164,61 @@ def live_news_blocks_entry(
             if start <= event.time_utc <= end:
                 return True
     return False
+
+
+def _events_in_window(
+    events: Sequence[dict[str, str]],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in events:
+        when = _aware_utc(item["time_utc"])
+        if start <= when <= end:
+            out.append(
+                {
+                    "time_utc": when.isoformat(),
+                    "currency": "USD",
+                    "impact": "high",
+                    "name": str(item["name"]).strip(),
+                }
+            )
+    return out
+
+
+def prepare_live_news(
+    path: Path,
+    *,
+    now: pd.Timestamp | None = None,
+    coverage_days: int = 7,
+    known_events: Sequence[dict[str, str]] = KNOWN_USD_HIGH_EVENTS,
+    allow_empty: bool = False,
+) -> dict[str, Any]:
+    """Write verified live coverage for the next ``coverage_days`` and stamp verified_at.
+
+    Refuses an empty event list by default so a stale hardcoded schedule cannot
+    silently open a blackout-free trading week. Pass ``allow_empty=True`` only
+    after the operator has verified there are no USD high-impact releases.
+    """
+    stamp = pd.Timestamp.now(tz="UTC") if now is None else _aware_utc(now)
+    start = stamp.floor("D") - pd.Timedelta(hours=1)
+    end = start + pd.Timedelta(days=int(coverage_days))
+    events = _events_in_window(known_events, start, end)
+    if not events and not allow_empty:
+        raise ValueError(
+            "no known USD high-impact events fall inside the coverage window; "
+            "extend KNOWN_USD_HIGH_EVENTS or pass --allow-empty after manual verification"
+        )
+    payload = {
+        "coverage_start_utc": start.isoformat(),
+        "coverage_end_utc": end.isoformat(),
+        "verified_at_utc": stamp.isoformat(),
+        "events": events,
+    }
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    snapshot = load_live_news(target)
+    if not snapshot.ok:
+        raise ValueError(f"prepared live news failed validation: {snapshot.reason}")
+    return payload

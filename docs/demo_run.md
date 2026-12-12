@@ -1,80 +1,124 @@
 # XAUUSD demo-run
 
-Read-only preflight checks run before evaluation: DEMO trade mode, server `Pepperstone-Demo`, exact unsuffixed `XAUUSD`, current symbol specs, unambiguous broker clock, and a fresh quote. Preflight does not send, modify, or close orders, and it does not switch accounts or change terminal settings. Shareable preflight output omits the account login number.
+Exploratory **Pepperstone DEMO** runner for two gold-only research_v2 setups. Operator UX mirrors the GBPJPY `demo-run` one-command style. **Research PASS / freeze / hold-out are not claimed** for these presets.
+
+## Strategies (not GBPJPY)
+
+| Preset | Idea |
+| --- | --- |
+| `london_sweep_reclaim` | Asia range → London sweep → reclaim → mid-range target; flatten 11:00 London |
+| `ny_compressed_orb_retest` | 15m NY ORB → breakout → retest → 1.5R; flatten 12:00 NY |
+
+Do **not** port GBPJPY `trend_m15_ema50` onto gold. V1 gold range/momentum/pullback presets already **FAIL**ed research.
+
+`--preset both` (London then New York) is the default for `scripts/start_demo.ps1`.
+
+## One command (Windows)
+
+MT5 must already be open and logged into **Pepperstone-Demo**. Algo Trading on. This script does not launch MT5.
+
+```powershell
+cd C:\path\to\xauusd-demo-orders
+.\.venv\Scripts\Activate.ps1
+python -m xauusd_research notify-test
+# after a successful test: set XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME and XAUUSD_TELEGRAM_ALERTS=1 in .env
+.\scripts\start_demo.ps1
+```
+
+`start_demo.ps1` will:
+
+1. Fail closed unless Telegram recurring alerts are ready (`check-telegram`)
+2. Create `config/demo/xauusd_risk.json` from tracked defaults when missing (`ensure-risk`)
+3. Write fresh `config/demo/xauusd_live_news.json` (`prepare-live-news`)
+4. Run continuous `demo-run --preset both --enable-demo-orders`
+
+Optional: `.\scripts\start_demo.ps1 -Once` for a single cycle.
+
+Equivalent raw command:
+
+```powershell
+python -m xauusd_research.demo demo-run --preset both --max-quote-age-seconds 15 --enable-demo-orders --risk-config config\demo\xauusd_risk.json --live-news config\demo\xauusd_live_news.json
+```
+
+## Preflight
+
+Read-only checks run before evaluation: DEMO trade mode, server `Pepperstone-Demo`, exact unsuffixed `XAUUSD`, current symbol specs, unambiguous broker clock, and a fresh quote. Preflight does not send, modify, or close orders, and it does not switch accounts or change terminal settings. Shareable preflight output omits the account login number.
+
+```powershell
+python -m xauusd_research.demo preflight --symbol XAUUSD --max-quote-age-seconds 15
+```
 
 `demo-run` defaults to no-send. Demo orders require `--enable-demo-orders` and a filled gold risk config.
 
 `demo-run` stays continuous unless `--once` is supplied. The gold lock is held for the whole process. Each cycle refreshes time, the attached account, and quotes. A disconnected terminal is attached again without logging in or switching accounts. Owned exits continue to be managed while the process runs.
 
-One process can take `--preset london_sweep_reclaim`, `--preset ny_compressed_orb_retest`, both flags, or `--preset both`. London is evaluated before New York. Both presets share the same gold risk limits, exposure, daily loss, and trade count. Existing session rules stay in force, and a signal whose entry minute has already passed is not acted on.
-
 ## Shutdown
 
 On stop, including Ctrl+C, the process manages ownership-verified exits once more: due flattens and missing protective stops. Positions that are not due to flatten stay at the broker with their current SL and TP. The gold lock is then released. Shutdown does not open a new entry.
 
-The kill switch and a stale or uncovered news calendar block new entries. They do not block an ownership-verified protective exit.
+The kill switch and a stale or uncovered news calendar block new entries. They do not block an ownership-verified protective exit. Create `state/xauusd_demo/STOP` to block new entries without killing the process.
 
 ## Live news calendar
 
-Demo entries use a separate live calendar, not the historical research file `config/news_calendar.csv`. Supply verified coverage in `config/demo/xauusd_live_news.json`, or pass `--live-news` with that file's path. The schema is `config/demo/xauusd_live_news.schema.json`. The example file contains placeholders and is not valid coverage.
+Demo entries use a separate live calendar, not the historical research file `config/news_calendar.csv` (that CSV currently ends 2026-12-09 and is not sufficient for live week coverage).
 
-Required fields:
+```powershell
+python -m xauusd_research.demo prepare-live-news
+```
 
-- `coverage_start_utc` and `coverage_end_utc`: the verified window, each with an explicit timezone.
-- `verified_at_utc`: when that coverage was checked, with an explicit timezone. It must not be later than the current time, and it must be no more than 24 hours old. Coverage may be verified before the window starts.
-- `events`: USD high-impact events inside the window. Each event must use currency `USD` and impact `high`. Use an empty list when the covered days have no such events. Do not invent events.
+Writes `config/demo/xauusd_live_news.json` (git-ignored) with:
 
-The runner reloads and validates this file on every cycle. Coverage must include 15 minutes before through 30 minutes after both the confirmation time and the entry time. Missing, invalid, or stale coverage blocks new entries. A USD high-impact event inside that window also blocks the entry. It does not block an ownership-verified protective exit.
+- `coverage_start_utc` / `coverage_end_utc` for the next 7 days
+- `verified_at_utc` stamped at prepare time
+- known USD high-impact events that fall inside that window (week of 2026-12-14: PPI, Retail Sales, S&P Global PMIs)
 
-## Entry accounting
+If no known events fall in the window, prepare **fails closed** (does not write an empty verified week). Extend `KNOWN_USD_HIGH_EVENTS` in `demo/live_news.py`, or only then use `--allow-empty` after manual confirmation.
 
-A shared maximum of five new gold entries applies per Israel day across both setups. A lower configured `max_trades_per_day` is respected, and a configured limit above five is rejected. An uncertain entry reserves one slot until it is settled. Partial fills count once. Closes do not count as entries. New risk stays blocked while a fill or close is still unaccounted for, including a closed ticket whose deal history is incomplete.
+Schema: `config/demo/xauusd_live_news.schema.json`. Placeholder example is not valid coverage.
 
-Close and SL/TP modification intents are saved before sending. PLACED, timeout, disconnect, and missing replies stay pending across cycles, shutdown, and restart. Unchanged volume or stops do not prove rejection. The earlier request is not retried until broker evidence settles it for the exact gold ticket.
-
-Shutdown stays no-send unless demo orders were explicitly enabled. Even then, shutdown does not open a new entry.
+`verified_at` may be up to **72 hours** old so a Saturday prepare still covers Monday London. Re-run `prepare-live-news` (or `start_demo.ps1`) if coverage ages out. The runner reloads the file every cycle. Missing, invalid, or stale coverage blocks new entries. A USD high-impact event inside the blackout window also blocks the entry. Protective exits are not blocked.
 
 ## Telegram alerts
 
-Entry and exit alerts use short Russian messages labeled `XAUUSD DEMO`, including the close reason. Breakeven and zero-USD closes are kept. They go only to the owner-confirmed XAUUSD bot and a verified private chat.
+Entry and exit alerts use short Russian messages labeled `XAUUSD DEMO`, including the close reason. They go only to the owner-confirmed XAUUSD bot and a verified private chat.
 
-Set `XAUUSD_TELEGRAM_BOT_TOKEN` and `XAUUSD_TELEGRAM_CHAT_ID` in the project-root `.env`. After `notify-test`, set `XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME` to the confirmed public bot username (without `@`). Recurring alerts stay disabled until `XAUUSD_TELEGRAM_ALERTS=1`. The target is verified with Telegram `getMe` / `getChat` and fails closed if the bot identity or private chat cannot be confirmed. GBPJPY `TELEGRAM_*` credentials are never used. Missing or invalid settings disable alerts and do not stop the runner. There is no offline preview command.
+Set in project-root `.env`:
 
-One-shot connectivity check (no MT5, no runner):
+```
+XAUUSD_TELEGRAM_BOT_TOKEN=...
+XAUUSD_TELEGRAM_CHAT_ID=...          # private numeric chat id
+XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME=...   # after notify-test, no @
+XAUUSD_TELEGRAM_ALERTS=1
+```
+
+Do not reuse GBPJPY `TELEGRAM_*` credentials. `start_demo.ps1` requires the full set above. Missing settings disable alerts inside the runner itself, but the start script refuses to launch with orders until Telegram is ready.
 
 ```powershell
 python -m xauusd_research notify-test
 # or: xauusd-demo notify-test
+python -m xauusd_research.demo check-telegram
 ```
 
-## Risk config schema
+## Risk config
 
-Required fields, all explicit and finite. Missing values and placeholders are rejected. Defaults are not inferred. GBPJPY risk numbers are not used. The USD daily loss cap requires a USD account. Sizing uses the broker loss tick value when the terminal provides one, otherwise the verified positive tick value.
+Tracked defaults: `config/demo/xauusd_risk.defaults.json`
 
-| Field | Type | Rule |
-| --- | --- | --- |
-| `risk_per_trade_pct` | number | greater than 0 and finite |
-| `max_concurrent_exposure_lots` | number | greater than 0 and finite |
-| `max_daily_loss_usd` | number | greater than 0 and finite |
-| `max_trades_per_day` | integer | at least 1 and at most 5 |
+| Field | Default |
+| --- | --- |
+| `risk_per_trade_pct` | 0.5 |
+| `max_concurrent_exposure_lots` | 0.1 |
+| `max_daily_loss_usd` | 100 |
+| `max_trades_per_day` | 3 |
 
-The example file `config/demo/xauusd_risk.example.json` contains placeholders and cannot enable orders.
+`ensure-risk` copies defaults into git-ignored `config/demo/xauusd_risk.json` when missing, then validates. Placeholder example cannot enable orders. Edit the local risk file if you need different DEMO limits. The USD daily loss cap requires a USD account.
 
-## PowerShell (review only, no orders)
+## Entry accounting
 
-Run these on the Windows machine after MT5 is already open and logged into the Pepperstone-Demo account. Do not launch MT5 from this command. This review task does not connect. These commands do not pass `--enable-demo-orders`, so they stay no-send.
+A shared maximum of five new gold entries applies per Israel day across both setups. A lower configured `max_trades_per_day` is respected. An uncertain entry reserves one slot until it is settled. Partial fills count once. Closes do not count as entries. New risk stays blocked while a fill or close is still unaccounted for.
 
-```powershell
-cd C:\path\to\xauusd
-.\.venv\Scripts\Activate.ps1
-python -m xauusd_research.demo risk-schema
-python -m xauusd_research.demo preflight --symbol XAUUSD --max-quote-age-seconds 15
-python -m xauusd_research.demo demo-run --preset both --max-quote-age-seconds 15 --live-news config\demo\xauusd_live_news.json --once
-```
+Close and SL/TP modification intents are saved before sending. PLACED, timeout, disconnect, and missing replies stay pending across cycles, shutdown, and restart.
 
-`config\demo\xauusd_risk.json` must be created from reviewed gold limits before any later opt-in. The placeholder example is rejected. `config\demo\xauusd_live_news.json` must contain verified live coverage before entries can proceed.
-
-Gold runtime paths:
+## Gold runtime paths
 
 - lock: `logs/xauusd_demo/demo_run.lock`
 - state: `state/xauusd_demo/demo_run_state.json`

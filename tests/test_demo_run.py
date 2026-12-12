@@ -2173,3 +2173,130 @@ def test_live_news_empty_events_need_explicit_coverage(tmp_path: Path):
         encoding="utf-8",
     )
     assert not live_news_covers_entry(load_live_news(stale), now)
+
+
+def test_live_news_verified_at_allows_72h_weekend_gap(tmp_path: Path):
+    from xauusd_research.demo.constants import LIVE_NEWS_MAX_AGE_HOURS
+    from xauusd_research.demo.live_news import live_news_covers_entry, load_live_news
+
+    assert LIVE_NEWS_MAX_AGE_HOURS == 72
+    now = pd.Timestamp("2026-12-14 07:00:00", tz="UTC")
+    fresh = tmp_path / "fresh.json"
+    _write_live_news(
+        fresh,
+        start="2026-12-12T00:00:00+00:00",
+        end="2026-12-19T00:00:00+00:00",
+        verified="2026-12-12T14:00:00+00:00",  # Saturday → Monday London (~41h)
+        events=[],
+    )
+    assert live_news_covers_entry(load_live_news(fresh), now)
+    too_old = tmp_path / "too_old.json"
+    _write_live_news(
+        too_old,
+        start="2026-12-12T00:00:00+00:00",
+        end="2026-12-19T00:00:00+00:00",
+        verified="2026-12-11T06:00:00+00:00",  # >72h before Monday
+        events=[],
+    )
+    assert not live_news_covers_entry(load_live_news(too_old), now)
+
+
+def test_prepare_live_news_includes_known_usd_highs(tmp_path: Path):
+    from xauusd_research.demo.live_news import live_news_covers_entry, load_live_news, prepare_live_news
+
+    path = tmp_path / "xauusd_live_news.json"
+    payload = prepare_live_news(
+        path,
+        now=pd.Timestamp("2026-12-12 12:00:00", tz="UTC"),
+        coverage_days=7,
+    )
+    assert path.is_file()
+    names = {event["name"] for event in payload["events"]}
+    assert "PPI" in names
+    assert "Retail Sales" in names
+    assert "S&P Global Manufacturing PMI" in names
+    snapshot = load_live_news(path)
+    assert snapshot.ok
+    assert live_news_covers_entry(snapshot, pd.Timestamp("2026-12-14 08:00:00", tz="UTC"))
+
+
+def test_prepare_live_news_refuses_empty_without_allow(tmp_path: Path):
+    from xauusd_research.demo.live_news import prepare_live_news
+
+    path = tmp_path / "empty.json"
+    with pytest.raises(ValueError, match="no known USD high-impact"):
+        prepare_live_news(
+            path,
+            now=pd.Timestamp("2027-03-01 12:00:00", tz="UTC"),
+            coverage_days=7,
+            known_events=(),
+        )
+    assert not path.exists()
+    payload = prepare_live_news(
+        path,
+        now=pd.Timestamp("2027-03-01 12:00:00", tz="UTC"),
+        coverage_days=7,
+        known_events=(),
+        allow_empty=True,
+    )
+    assert payload["events"] == []
+    assert path.is_file()
+
+
+def test_ensure_risk_copies_defaults(tmp_path: Path):
+    from xauusd_research.demo.risk_config import ensure_risk_config
+
+    defaults = tmp_path / "defaults.json"
+    defaults.write_text(
+        json.dumps(
+            {
+                "risk_per_trade_pct": 0.5,
+                "max_concurrent_exposure_lots": 0.1,
+                "max_daily_loss_usd": 100,
+                "max_trades_per_day": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    target = tmp_path / "nested" / "xauusd_risk.json"
+    risk = ensure_risk_config(target, defaults_path=defaults)
+    assert target.is_file()
+    assert risk.risk_per_trade_pct == 0.5
+    assert risk.max_trades_per_day == 3
+    # second call keeps existing file
+    target.write_text(
+        json.dumps(
+            {
+                "risk_per_trade_pct": 0.25,
+                "max_concurrent_exposure_lots": 0.05,
+                "max_daily_loss_usd": 50,
+                "max_trades_per_day": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    again = ensure_risk_config(target, defaults_path=defaults)
+    assert again.risk_per_trade_pct == 0.25
+
+
+def test_cli_prepare_live_news_and_ensure_risk(tmp_path: Path):
+    from xauusd_research.demo import cli as demo_cli
+
+    defaults = tmp_path / "defaults.json"
+    defaults.write_text(
+        json.dumps(
+            {
+                "risk_per_trade_pct": 0.5,
+                "max_concurrent_exposure_lots": 0.1,
+                "max_daily_loss_usd": 100,
+                "max_trades_per_day": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    risk_path = tmp_path / "xauusd_risk.json"
+    news_path = tmp_path / "xauusd_live_news.json"
+    assert demo_cli.main(["ensure-risk", "--path", str(risk_path), "--defaults", str(defaults)]) == 0
+    assert risk_path.is_file()
+    assert demo_cli.main(["prepare-live-news", "--path", str(news_path), "--days", "7"]) == 0
+    assert news_path.is_file()

@@ -120,3 +120,15 @@ def load_risk_config(path: Path | None) -> GoldRiskConfig:
     if not isinstance(raw, dict):
         raise RiskConfigError("gold risk config must be a JSON object")
     return parse_risk_config(raw)
+
+
+def ensure_risk_config(path: Path, *, defaults_path: Path) -> GoldRiskConfig:
+    """Create ``path`` from tracked defaults when missing, then load and validate."""
+    target = Path(path)
+    if not target.is_file():
+        source = Path(defaults_path)
+        if not source.is_file():
+            raise RiskConfigError(f"gold risk defaults not found: {source}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    return load_risk_config(target)

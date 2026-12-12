@@ -142,6 +142,22 @@ def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, s
     )
 
 
+def require_telegram_alerts_ready(env: Optional[dict[str, str]] = None) -> TelegramConfig:
+    """Fail closed when start_demo needs recurring XAUUSD Telegram alerts."""
+    cfg = load_telegram_config(env=env)
+    if not cfg.token:
+        raise ValueError(f"missing {ENV_TOKEN}")
+    if not cfg.chat_id:
+        raise ValueError(f"missing {ENV_CHAT}")
+    if cfg.blocked_reason:
+        raise ValueError(cfg.blocked_reason)
+    if not cfg.expected_bot_username:
+        raise ValueError(f"missing {ENV_EXPECTED_BOT} (set after notify-test, no @)")
+    if not cfg.alerts_opt_in:
+        raise ValueError(f"set {ENV_ALERTS}=1 after notify-test to enable recurring alerts")
+    return cfg
+
+
 def _default_transport(
     method: str,
     token: str,

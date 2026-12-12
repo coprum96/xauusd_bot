@@ -64,11 +64,14 @@ ORDER_STATE_EXPIRED = 6
 ORDER_FINAL_STATES = frozenset(
     {ORDER_STATE_CANCELED, ORDER_STATE_FILLED, ORDER_STATE_REJECTED, ORDER_STATE_EXPIRED}
 )
-LIVE_NEWS_MAX_AGE_HOURS = 24
+# Weekend start → Monday London: keep verified coverage usable across the gap.
+LIVE_NEWS_MAX_AGE_HOURS = 72
 
 PRIMARY_PRESETS = ("london_sweep_reclaim", "ny_compressed_orb_retest")
 SHARED_MAX_NEW_ENTRIES_PER_DAY = 5
 LIVE_NEWS_RELATIVE = "config/demo/xauusd_live_news.json"
+RISK_RELATIVE = "config/demo/xauusd_risk.json"
+RISK_DEFAULTS_RELATIVE = "config/demo/xauusd_risk.defaults.json"
 
 PLACEHOLDER_MARKERS = (
     "FILL",
