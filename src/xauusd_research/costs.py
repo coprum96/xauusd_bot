@@ -34,8 +34,16 @@ def typical_spread_at(expanding: pd.Series, ts: pd.Timestamp, fallback: float = 
     return float(val)
 
 
-def is_rollover_server(ts: pd.Timestamp, server_timezone: str) -> bool:
-    local = pd.Timestamp(ts).tz_convert(server_timezone)
+def is_rollover_server(
+    ts: pd.Timestamp,
+    server_timezone: str,
+    server_dst_rule: str = "US",
+) -> bool:
+    from xauusd_research.timeutils import utc_to_mt5_server_wall
+
+    local = utc_to_mt5_server_wall(
+        ts, server_timezone=server_timezone, server_dst_rule=server_dst_rule
+    )
     return local.hour == 23
 
 

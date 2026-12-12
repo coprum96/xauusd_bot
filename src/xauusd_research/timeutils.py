@@ -114,6 +114,81 @@ def mt5_server_offset_hours(ts_naive: pd.Timestamp, dst_rule: str) -> int:
     raise ValueError(f"Unknown server_dst_rule {dst_rule!r}; use 'US' or 'none'")
 
 
+def _us_server_offset_from_utc(ts_utc: pd.Timestamp) -> int:
+    """Server offset for a UTC instant under the US GMT+2/+3 rule.
+
+    The offset is defined by the server calendar date. Checking +2 and +3
+    keeps a summer wall time on the same clock the inbound conversion used.
+    """
+    utc = pd.Timestamp(ts_utc).tz_convert("UTC")
+    matches: list[int] = []
+    for off in (2, 3):
+        local_naive = (utc + pd.Timedelta(hours=off)).tz_localize(None)
+        if mt5_server_offset_hours(pd.Timestamp(local_naive), "US") == off:
+            matches.append(off)
+    if len(matches) == 1:
+        return matches[0]
+    probe = (utc + pd.Timedelta(hours=2)).tz_localize(None)
+    return mt5_server_offset_hours(pd.Timestamp(probe), "US")
+
+
+def utc_to_mt5_server_wall(
+    ts: pd.Timestamp,
+    *,
+    server_timezone: str,
+    server_dst_rule: str,
+) -> pd.Timestamp:
+    """Convert a UTC timestamp to naive broker/server wall time."""
+    utc = pd.Timestamp(ts)
+    if utc.tzinfo is None:
+        utc = utc.tz_localize("UTC")
+    else:
+        utc = utc.tz_convert("UTC")
+    rule = (server_dst_rule or "none").strip().upper()
+    if rule == "US":
+        off = _us_server_offset_from_utc(utc)
+        return (utc + pd.Timedelta(hours=off)).tz_localize(None)
+    local = utc.tz_convert(get_zoneinfo(server_timezone))
+    return local.tz_localize(None)
+
+
+def utc_index_to_mt5_server_naive(
+    index: pd.DatetimeIndex,
+    *,
+    server_timezone: str,
+    server_dst_rule: str,
+) -> pd.DatetimeIndex:
+    """Convert a UTC index to naive broker/server wall times."""
+    values = [
+        utc_to_mt5_server_wall(
+            pd.Timestamp(ts),
+            server_timezone=server_timezone,
+            server_dst_rule=server_dst_rule,
+        )
+        for ts in index
+    ]
+    return pd.DatetimeIndex(values)
+
+
+def round_trip_mt5_server_index(
+    index: pd.DatetimeIndex,
+    *,
+    server_timezone: str,
+    server_dst_rule: str,
+) -> pd.DatetimeIndex:
+    """Server wall time to UTC and back. Internal timestamps stay UTC."""
+    utc = localize_mt5_server_index(
+        index,
+        server_timezone=server_timezone,
+        server_dst_rule=server_dst_rule,
+    )
+    return utc_index_to_mt5_server_naive(
+        utc,
+        server_timezone=server_timezone,
+        server_dst_rule=server_dst_rule,
+    )
+
+
 def localize_mt5_server_index(
     index: pd.DatetimeIndex,
     *,

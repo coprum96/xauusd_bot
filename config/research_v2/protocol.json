@@ -1,0 +1,155 @@
+{
+  "namespace": "research-v2",
+  "status": "exploratory",
+  "base_commit": "0055e51ba2c4346453d5c5b6fa64e87f8045c720",
+  "validation_end_required": "2026-07-15T21:00:00Z",
+  "holdout_forbidden": true,
+  "optimization": false,
+  "automatic_promotion": false,
+  "second_experiment": false,
+  "select_neighbor": false,
+  "validation_is_confirmatory": false,
+  "bootstrap_p5_total_r": "strictly_greater_than_0",
+  "legacy_bootstrap_gate": "greater_than_or_equal_0",
+  "insufficient_sample_or_coverage": "INCONCLUSIVE",
+  "gates": {
+    "train_normal_avg_r_positive": true,
+    "train_normal_total_r_positive": true,
+    "validation_normal_avg_r_positive": true,
+    "validation_normal_total_r_positive": true,
+    "validation_2x_spread_avg_r_positive": true,
+    "validation_2x_spread_total_r_positive": true,
+    "stress_validation_pf_strictly_greater_than": 1.15,
+    "normal_validation_max_dd_r": 15.0,
+    "min_positive_walk_forward_steps": 3,
+    "min_trades_train_plus_validation": 200,
+    "min_trades_validation": 60
+  },
+  "common": {
+    "weekdays": "Monday-Friday in each preset IANA venue timezone",
+    "dst_aware": true,
+    "windows": "half-open",
+    "next_day_fills": false,
+    "signal_prices": "bid OHLC",
+    "bars": "complete closed M5 only",
+    "atr": "Wilder ATR(14) of the last closed M5 strictly before the start of the initial sweep or breakout bar",
+    "atr_fixed_for_setup": true,
+    "ny_range_atr": "Wilder ATR(14) known at 09:45 America/New_York, through the 09:40 bar, before any breakout bar",
+    "reject_setup_across_bar_gap": true,
+    "reject_incomplete_reference_range": true,
+    "reject_setup_across_split_boundary": true,
+    "setups_per_local_date": "first fully formed setup and one entry attempt; if skipped, stand down",
+    "fill": "M1 open whose timestamp equals the M5 confirmation close",
+    "skip_fill_if": [
+      "exact M1 timestamp absent",
+      "fill at or after entry cutoff",
+      "fill on the wrong side of the stop or target",
+      "fill local date differs from the setup local date"
+    ],
+    "levels_r_and_lots": "computed on the actual modeled fill",
+    "costs": "bid/ask, spread, commission, slippage, gap handling, stop-first on ambiguous bars",
+    "absolute_stops_and_targets": true,
+    "recenter_stop_or_target_on_fill": false,
+    "news_blackout": "USD high-impact, -30/+15 minutes, at signal confirmation and at fill",
+    "friday_late": "existing Israel Friday rule at or after 16:00",
+    "spread_guard": "effective spread of the scenario versus the actual stop distance",
+    "force_close": "existing session-end convention at the preset cutoff; never carry across a split",
+    "max_stop_distance_atr": 2.0,
+    "trailing": false,
+    "partials": false,
+    "max_stop_atr_rule": "skip if actual stop distance > 2A"
+  },
+  "presets": [
+    {
+      "name": "london_sweep_reclaim",
+      "role": "primary",
+      "exploratory": true,
+      "timezone": "Europe/London",
+      "reference_window": ["00:00", "08:00"],
+      "sweep_window": ["08:00", "10:00"],
+      "sweep_atr": 0.20,
+      "sweep_sensitivity": [0.16, 0.24],
+      "reclaim": "strict close inside (L, H) on the sweep bar or the immediately next M5",
+      "two_sided_sweep": "reject an excursion beyond both edges during the setup",
+      "stop": "sweep-to-confirmation extreme minus 0.10A for long, plus 0.10A for short",
+      "stop_buffer_atr": 0.10,
+      "target": "(H+L)/2",
+      "min_reward_risk": 1.2,
+      "flatten": "11:00",
+      "entry_cutoff": "10:00",
+      "entry_cutoff_strictly_before": true
+    },
+    {
+      "name": "ny_compressed_orb_retest",
+      "role": "primary",
+      "exploratory": true,
+      "timezone": "America/New_York",
+      "reference_window": ["09:30", "09:45"],
+      "range_cap_atr": 2.50,
+      "range_cap_sensitivity": [2.00, 3.00],
+      "breakout_start": "09:45",
+      "breakout_atr": 0.10,
+      "breakout": "closed M5 beyond H+0.10A for long or below L-0.10A for short",
+      "retest_bars": 3,
+      "retest": "long low <= H and close > H; short high >= L and close < L",
+      "cancel": "close at or back through the broken edge before confirmation",
+      "breakout_attempts": "only the first breakout attempt of the day",
+      "confirmation_and_fill_before": "11:00",
+      "stop": "retest low - 0.10A for long; retest high + 0.10A for short",
+      "stop_buffer_atr": 0.10,
+      "target_r_from_modeled_fill": 1.5,
+      "flatten": "12:00",
+      "entry_cutoff": "11:00"
+    }
+  ],
+  "trials": {
+    "primary": ["london_sweep_reclaim", "ny_compressed_orb_retest"],
+    "sensitivity": [
+      "london_sweep_reclaim sweep_atr=0.16",
+      "london_sweep_reclaim sweep_atr=0.24",
+      "ny_compressed_orb_retest range_cap_atr=2.00",
+      "ny_compressed_orb_retest range_cap_atr=3.00"
+    ],
+    "ranking": false
+  },
+  "input": {
+    "pre_scoped_m1": true,
+    "must_end_strictly_before_validation_end": true,
+    "reject_post_cutoff_row": true,
+    "open_full_export": false,
+    "freeze_or_holdout_commands": false,
+    "update_split_bounds": false,
+    "checksum": "scoped input file only",
+    "verify": [
+      "broker-timezone conversion",
+      "scope",
+      "expected first bar equals frozen data_first",
+      "train and validation segments are nonempty and clean"
+    ],
+    "news_coverage": "scoped test range",
+    "internal_gaps": "every missing UTC minute between adjacent bar opens must be covered by documented closed sessions; dated exceptions are half-open UTC intervals; gaps longer than four days are rejected"
+  },
+  "outputs": {
+    "reports": "reports/research_v2",
+    "state": "state/research_v2",
+    "config": "config/research_v2"
+  },
+  "later_review_command": "xauusd-research-v2 --csv data/XAUUSD_M1_scoped_before_20260715T210000Z.csv --spec config/xauusd_spec.json --bounds config/split_bounds.json --news config/news_calendar.csv --reports reports/research_v2 --state state/research_v2",
+  "changelog": [
+    {
+      "date": "2026-12-11",
+      "amendment": "London entry cutoff set to 10:00, strictly before; flatten remains 11:00.",
+      "reason": "The protocol JSON recorded the London entry cutoff as 11:00, which is the flatten time. Entry fills must occur strictly before 10:00 Europe/London, separate from the 11:00 flatten."
+    },
+    {
+      "date": "2026-12-11",
+      "amendment": "Scoped M1 internal gaps require documented closure coverage. Christmas 2024 exception remains unset.",
+      "reason": "The empty-day rule and blanket two-hour tolerance do not prove that every missing minute belongs to a documented closed session."
+    },
+    {
+      "date": "2026-12-11",
+      "amendment": "Native MT5 angle-bracket headers, half-open Pepperstone-Demo sessions, and a read-only all-gap diagnostic.",
+      "reason": "Native exports use angle-bracket headers. MetaQuotes sessions exclude the listed close. Gap review must report uncovered minutes without treating them as valid."
+    }
+  ]
+}

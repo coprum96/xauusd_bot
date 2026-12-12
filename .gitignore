@@ -21,12 +21,20 @@ data/*
 # Runtime / research outputs (state/ is tracked: variants + holdout lock)
 logs/*
 !logs/.gitkeep
+logs/xauusd_demo/
+state/xauusd_demo/
+config/demo/xauusd_risk.json
+config/demo/xauusd_live_news.json
 reports/*
 !reports/.gitkeep
 !reports/.gitkeep_tree
 # Keep state/ tracked; ignore accidental bulky dumps under it
 state/**/*.csv
 state/**/*.parquet
+state/research_v2/
+reports/research_v2/
+config/xauusd_spec.review.json
+config/split_bounds.local.json
 
 # Large generated artifacts
 *.csv.gz

@@ -11,6 +11,7 @@ import pandas as pd
 from xauusd_research.config import COST_SCENARIOS, Paths, assert_spec_ready
 from xauusd_research.data.loader import refuse_holdout_in_research
 from xauusd_research.engine.backtest import run_backtest
+from xauusd_research.models import validate_candles
 from xauusd_research.engine.metrics import summarize_trades
 from xauusd_research.news import load_news_calendar
 from xauusd_research.research.report import fmt_stats, stats_row, write_summary_md, write_trades_csv
@@ -27,6 +28,40 @@ from xauusd_research.research.variants import append_variant, count_variants
 from xauusd_research.research.walkforward import run_walk_forward
 from xauusd_research.progress import begin, done, finished, presets_in_config, stage
 from xauusd_research.strategies.base import Preset, load_presets, write_default_presets
+
+
+def preflight_research(
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    presets: list[Preset],
+    *,
+    spec,
+    news,
+) -> list[str]:
+    """Print segment health and abort when a preset has signals but no trades."""
+    lines: list[str] = []
+    for segment_name, segment in (("train", train), ("validation", validation)):
+        validate_candles(segment)
+        nan_close = int(segment["close"].isna().sum()) if len(segment) else 0
+        for preset in presets:
+            result = run_backtest(
+                segment,
+                preset,
+                scenario=COST_SCENARIOS[0],
+                spec=spec,
+                news=news,
+            )
+            line = (
+                f"preflight {preset.name} {segment_name}: rows={len(segment)} "
+                f"nan_close={nan_close} signals={result.signals_seen} trades={len(result.trades)}"
+            )
+            print(line, flush=True)
+            lines.append(line)
+            if result.signals_seen > 0 and len(result.trades) == 0:
+                raise RuntimeError(
+                    f"{preset.name} {segment_name}: signals={result.signals_seen} but trades=0"
+                )
+    return lines
 
 
 def run_research(
@@ -51,6 +86,7 @@ def run_research(
     validation = m1_research.loc[
         (m1_research.index >= bounds.train_end) & (m1_research.index < bounds.validation_end)
     ]
+    preflight_research(train, validation, presets, spec=spec, news=news)
 
     summary_lines = [
         "# XAUUSD research summary (train + validation only)",

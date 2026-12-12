@@ -1,12 +1,12 @@
-# xauusd_bot — XAUUSD (gold) short-term research
+# xauusd_bot — XAUUSD (gold) research + exploratory DEMO
 
-Research-only toolkit to test whether a **simple gold intraday strategy** has an edge after realistic costs, with strict overfitting control. **"No edge found" is a valid result.**
+Research toolkit to test whether a **simple gold intraday strategy** has an edge after realistic costs, with strict overfitting control. **"No edge found" is a valid result.**
 
 - **Python 3.11+**, pandas, numpy, pytest
-- No live trading, no order sending, no broker credentials in code
-- Stage 2 (demo-run) is intentionally **not** included until a preset gets PASS and is frozen
+- Research paths never send orders
+- Exploratory **Pepperstone DEMO** runner is included on this branch (no real-money mode). Research **PASS is not claimed** for the live presets
 
-Discipline reused from an earlier GBPJPY research project (chronological split, cost model, one-shot hold-out lock, report format). **No GBPJPY parameters, pip logic, session times, or filters were copied.**
+Discipline reused from an earlier GBPJPY research project (chronological split, cost model, one-shot hold-out lock, report format). **No GBPJPY strategy parameters were copied onto gold.**
 
 ## Setup
 
@@ -80,9 +80,21 @@ Candles are bid OHLC + spread. Longs enter ask / exit bid; shorts enter bid / ex
 
 Multiple-testing note in reports is a **crude Sharpe/√N estimate**, not the Bailey/López de Prado DSR.
 
-## Stage 2 (not in this repo yet)
+## DEMO run (Windows, Pepperstone-Demo)
 
-Only after a PASS + freeze: demo-run against an MT5 **DEMO** account. No real-money mode.
+Operator flow mirrors GBPJPY `demo-run`, but the strategies are gold-only:
+
+- `london_sweep_reclaim`
+- `ny_compressed_orb_retest`
+
+```powershell
+cp .env.example .env   # fill MT5_* and XAUUSD_TELEGRAM_*
+python -m xauusd_research notify-test
+# then set XAUUSD_TELEGRAM_EXPECTED_BOT_USERNAME and XAUUSD_TELEGRAM_ALERTS=1
+.\scripts\start_demo.ps1
+```
+
+Full detail: [`docs/demo_run.md`](docs/demo_run.md). Kill switch: `state/xauusd_demo/STOP`.
 
 ## Tests
 

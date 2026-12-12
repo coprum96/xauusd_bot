@@ -104,54 +104,55 @@ def _simulate_exit(
         bid_o = float(opens[i])
         bid_h = float(highs[i])
         bid_l = float(lows[i])
-        spread = float(spreads[i]) * scenario.spread_mult
+        raw_spread = float(spreads[i])
+        spread = raw_spread * scenario.spread_mult
 
         if ts >= pos.session_end:
-            exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "session_end", False, spread
+            exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "session_end", False, raw_spread
             break
 
         if direction == "long":
             if bid_o <= pos.sl:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, raw_spread
                 break
             if bid_o >= pos.tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, raw_spread
                 break
             hit_sl = bid_l <= pos.sl
             hit_tp = bid_h >= pos.tp
             if hit_sl and hit_tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, raw_spread
                 break
             if hit_sl:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl, "SL", True, raw_spread
                 break
             if hit_tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp, "TP", False, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp, "TP", False, raw_spread
                 break
         else:
             ask_o, ask_h, ask_l, _ = short_ask_ohlc(bid_o, bid_h, bid_l, float(closes[i]), spread)
             if ask_o >= pos.sl:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "SL", True, raw_spread
                 break
             if ask_o <= pos.tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, bid_o, "TP", False, raw_spread
                 break
             hit_sl = ask_h >= pos.sl
             hit_tp = ask_l <= pos.tp
             if hit_sl and hit_tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, raw_spread
                 break
             if hit_sl:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.sl - spread, "SL", True, raw_spread
                 break
             if hit_tp:
-                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp - spread, "TP", False, spread
+                exit_time, exit_bid, exit_reason, is_stop, exit_spread = ts, pos.tp - spread, "TP", False, raw_spread
                 break
     else:
         last_ts = bars.index[-1] if len(bars) else pos.entry_time
         exit_time = last_ts
         exit_bid = float(bars.iloc[-1]["close"]) if len(bars) else pos.entry
-        exit_spread = float(bars.iloc[-1]["spread"]) * scenario.spread_mult if len(bars) else pos.spread_at_entry
+        exit_spread = float(bars.iloc[-1]["spread"]) if len(bars) else pos.spread_at_entry
         exit_reason = "session_end"
 
     typical = typical_spread_at(typical_series, exit_time, fallback=pos.spread_at_entry)

@@ -11,6 +11,7 @@ from xauusd_research.timeutils import (
     localize_mt5_server_index,
     localize_naive_to_utc,
     mt5_server_offset_hours,
+    round_trip_mt5_server_index,
 )
 
 
@@ -43,6 +44,15 @@ def test_us_server_dst_rule_gmt2_gmt3():
     utc = localize_mt5_server_index(idx, server_timezone="Etc/GMT-2", server_dst_rule="US")
     assert utc[0] == pd.Timestamp("2024-02-15 08:00:00", tz="UTC")
     assert utc[1] == pd.Timestamp("2024-07-15 07:00:00", tz="UTC")
+
+
+def test_server_timestamp_round_trip_keeps_summer_and_winter():
+    walls = pd.DatetimeIndex(["2024-02-15 10:00:00", "2024-07-15 10:00:00"])
+    back = round_trip_mt5_server_index(
+        walls, server_timezone="Etc/GMT-2", server_dst_rule="US"
+    )
+    assert back[0] == pd.Timestamp("2024-02-15 10:00:00")
+    assert back[1] == pd.Timestamp("2024-07-15 10:00:00")
 
 
 def test_session_utc_shifts_on_mismatched_dst_weeks():

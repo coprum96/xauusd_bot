@@ -91,12 +91,12 @@ def _read_raw_m1(path: Path, server_timezone: str | None = None) -> pd.DataFrame
         )
     out = pd.DataFrame(
         {
-            "open": frame["open"].astype("float64"),
-            "high": frame["high"].astype("float64"),
-            "low": frame["low"].astype("float64"),
-            "close": frame["close"].astype("float64"),
-            "tick_volume": frame["tick_volume"].astype("float64"),
-            "spread": frame["spread"].astype("float64") * float(spec.point),
+            "open": frame["open"].astype("float64").to_numpy(),
+            "high": frame["high"].astype("float64").to_numpy(),
+            "low": frame["low"].astype("float64").to_numpy(),
+            "close": frame["close"].astype("float64").to_numpy(),
+            "tick_volume": frame["tick_volume"].astype("float64").to_numpy(),
+            "spread": frame["spread"].astype("float64").to_numpy() * float(spec.point),
         },
         index=index,
     )
