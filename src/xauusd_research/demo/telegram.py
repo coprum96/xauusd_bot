@@ -118,6 +118,47 @@ class TelegramConfig:
         return self.credentials_present and self.target_verified and not self.blocked_reason
 
 
+def _token_fingerprint(token: str) -> str:
+    text = str(token or "")
+    if not text:
+        return "empty"
+    tail = text[-4:] if len(text) >= 4 else text
+    return f"len={len(text)} colon={'yes' if ':' in text else 'no'} ends_with=...{tail}"
+
+
+def telegram_env_debug(env: Optional[dict[str, str]] = None, *, root: Optional[Path] = None) -> str:
+    """Safe debug lines for operators. Never includes the full token."""
+    source = env if env is not None else os.environ
+    xau_token = _env_value(source, ENV_TOKEN)
+    plain_token = _env_value(source, ENV_TOKEN_FALLBACK)
+    xau_chat = _env_value(source, ENV_CHAT)
+    plain_chat = _env_value(source, ENV_CHAT_FALLBACK)
+    chosen_token_key = ENV_TOKEN if xau_token else (ENV_TOKEN_FALLBACK if plain_token else "(none)")
+    chosen_chat_key = ENV_CHAT if xau_chat else (ENV_CHAT_FALLBACK if plain_chat else "(none)")
+    chosen = _env_value(source, ENV_TOKEN, ENV_TOKEN_FALLBACK)
+    cwd_env = Path.cwd() / ".env"
+    root_env = (Path(root) / ".env") if root is not None else None
+    lines = [
+        f"cwd={Path.cwd()}",
+        f".env cwd exists={cwd_env.is_file()} path={cwd_env}",
+    ]
+    if root_env is not None:
+        lines.append(f".env root exists={root_env.is_file()} path={root_env}")
+    lines.extend(
+        [
+            f"key_used_for_token={chosen_token_key}",
+            f"key_used_for_chat={chosen_chat_key}",
+            f"{ENV_TOKEN} set={'yes' if xau_token else 'no'}",
+            f"{ENV_TOKEN_FALLBACK} set={'yes' if plain_token else 'no'}",
+            f"{ENV_CHAT} set={'yes' if xau_chat else 'no'}",
+            f"{ENV_CHAT_FALLBACK} set={'yes' if plain_chat else 'no'}",
+            f"token_fingerprint={_token_fingerprint(chosen)}",
+            f"chat_id_len={len(xau_chat or plain_chat)}",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def load_telegram_config(timeout_seconds: float = 5.0, env: Optional[dict[str, str]] = None) -> TelegramConfig:
     source = env if env is not None else os.environ
     token = _env_value(source, ENV_TOKEN, ENV_TOKEN_FALLBACK)
@@ -554,9 +595,17 @@ def run_notify_test(*, root: Optional[Path] = None) -> int:
 
     project_root = root if root is not None else Path.cwd()
     maybe_load_dotenv(project_root)
+    print(telegram_env_debug(root=project_root))
     ok, detail = notify_test()
     if ok:
         print(detail)
         return 0
     print(f"error: Telegram notify-test failed: {detail}", file=sys.stderr)
+    if "401" in str(detail):
+        print(
+            "hint: HTTP 401 = Telegram rejected the token that was actually loaded. "
+            f"Check key_used_for_token above. Prefer only {ENV_TOKEN}=... and delete stale "
+            f"{ENV_TOKEN_FALLBACK}. Revoke/reissue in @BotFather if needed.",
+            file=sys.stderr,
+        )
     return 2

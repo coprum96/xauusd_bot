@@ -116,14 +116,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "notify-test":
         return run_notify_test(root=root)
     if args.command == "check-telegram":
+        from xauusd_research.demo.telegram import telegram_env_debug, verify_telegram_target
+
         maybe_load_dotenv(root)
+        print(telegram_env_debug(root=root))
         try:
             cfg = require_telegram_alerts_ready()
         except ValueError as exc:
             print(f"error: Telegram not ready for start_demo: {exc}", file=sys.stderr)
             return 2
-        from xauusd_research.demo.telegram import verify_telegram_target
-
         verified, detail = verify_telegram_target(cfg, require_expected_bot=False, allow_live=True)
         if not verified.target_verified:
             print(f"error: Telegram target verification failed: {detail}", file=sys.stderr)
